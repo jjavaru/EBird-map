@@ -1,0 +1,729 @@
+// eBird Needs Map: UI. Data flow per search:
+//   1. GET /api/nearby  -> every species reported within 50 km (one eBird call)
+//   2. GET /api/list    -> names on the life/year list (static, cached)
+//   3. targets = nearby species not on the list
+//   4. GET /api/species for each target, a few at a time, rendering as they arrive
+// Every response is independent of the user's list and checked-off species, so the
+// browser/CDN can cache them, and switching lists or undoing a check-off reuses them.
+import {
+  buildLocations, computeTargets, filterLocations, HttpError, roundPoint, runLimited, withRetry,
+} from './core.js';
+
+const SPECIES_CONCURRENCY = 3;
+const DEFAULT_CENTER = { lat: 39.95, lng: -82.99 }; // Columbus, OH
+const SEEN_KEY = 'ebird-map.seenSpecies';
+const LAST_SEARCH_KEY = 'ebird-map.lastSearch';
+const SNAPSHOT_KEY = 'ebird-map.lastResults.v2';
+
+// Demo mode: fake data from demo-data.js, no API calls. Use ?demo in the URL
+// (or open index.html straight from disk).
+const DEMO_MODE = new URLSearchParams(window.location.search).has('demo')
+  || window.location.protocol === 'file:';
+
+const $ = (id) => document.getElementById(id);
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+const state = {
+  listType: 'life',
+  home: null,               // rounded search center
+  nearby: [],               // /api/nearby species for home
+  lists: {},                // listType -> { sciNames, comNames }
+  results: new Map(),       // speciesCode -> { speciesCode, comName, sightings }
+  failed: new Set(),        // species codes whose request gave up
+  loading: new Set(),       // species codes in flight
+  picked: new Set(),        // species the user asked for via the picker (shown even if on the list)
+  selected: null,           // species code highlighted on the map
+  days: 7,
+  offline: null,            // notice text when showing a saved snapshot
+  search: null,             // AbortController for the current search
+};
+
+// ---------------------------------------------------------------------------
+// Storage helpers (storage can be unavailable, e.g. private mode)
+// ---------------------------------------------------------------------------
+function storageGet(key) {
+  try {
+    return JSON.parse(localStorage.getItem(key));
+  } catch {
+    return null;
+  }
+}
+
+function storageSet(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch (e) {
+    console.warn(`Could not save ${key} to localStorage:`, e);
+  }
+}
+
+// Checked-off ("seen") species. Shape: { [speciesCode]: { name, checkedAt } }.
+// Applies to both lists, since a sighting today counts toward both.
+let seenSpecies = storageGet(SEEN_KEY) || {};
+const isSeen = (code) => Object.prototype.hasOwnProperty.call(seenSpecies, code);
+
+function escapeHtml(str) {
+  return String(str).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+// ---------------------------------------------------------------------------
+// API
+// ---------------------------------------------------------------------------
+let demoFetch = null;
+
+async function apiGet(path, params, { signal } = {}) {
+  const url = `/api/${path}?${new URLSearchParams(params)}`;
+  let response;
+  if (DEMO_MODE) {
+    demoFetch ??= (await import('../demo-data.js')).demoFetch;
+    response = await demoFetch(url);
+  } else {
+    response = await fetch(url, { signal });
+  }
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    const retryAfter = Number(response.headers.get('retry-after')) || null;
+    throw new HttpError(response.status, body.error || `HTTP ${response.status}`, retryAfter);
+  }
+  return response.json();
+}
+
+async function getList(listType) {
+  state.lists[listType] ??= await apiGet('list', { type: listType });
+  return state.lists[listType];
+}
+
+// ---------------------------------------------------------------------------
+// Which species to show
+// ---------------------------------------------------------------------------
+function currentTargets() {
+  const list = state.lists[state.listType];
+  return list ? computeTargets(state.nearby, list) : [];
+}
+
+/** Species codes that belong on the map right now. */
+function visibleCodes() {
+  const codes = new Set(currentTargets().map((s) => s.speciesCode).filter((c) => !isSeen(c)));
+  state.picked.forEach((c) => codes.add(c));
+  return codes;
+}
+
+/** Fetch any visible species we don't have yet, a few at a time. */
+async function loadMissingSpecies() {
+  const search = state.search;
+  const todo = [...visibleCodes()].filter(
+    (c) => !state.results.has(c) && !state.loading.has(c),
+  );
+  if (!todo.length) return;
+  todo.forEach((c) => { state.loading.add(c); state.failed.delete(c); });
+  renderStatus();
+
+  const { lat, lng } = state.home;
+  await runLimited(
+    todo,
+    SPECIES_CONCURRENCY,
+    (code) => withRetry(
+      () => apiGet('species', { code, lat, lng }, { signal: search.signal }),
+      { signal: search.signal },
+    ),
+    {
+      signal: search.signal,
+      onSettled(code, error, result) {
+        state.loading.delete(code);
+        if (error) {
+          console.warn(`Could not load ${code}:`, error.message);
+          state.failed.add(code);
+        } else {
+          state.results.set(code, result);
+        }
+        scheduleRender();
+      },
+    },
+  );
+  if (search.signal.aborted) return;
+  saveSnapshot();
+  scheduleRender({ fit: !state.selected });
+}
+
+// ---------------------------------------------------------------------------
+// Searching
+// ---------------------------------------------------------------------------
+async function searchAt(lat, lng, loadingText = 'Loading bird data...') {
+  state.search?.abort();
+  const search = (state.search = new AbortController());
+  const home = roundPoint({ lat, lng });
+
+  const loading = $('loading');
+  loading.style.display = 'block';
+  loading.textContent = loadingText;
+  $('map').classList.add('loading');
+  try {
+    const [nearby] = await Promise.all([
+      apiGet('nearby', home, { signal: search.signal }),
+      getList(state.listType),
+    ]);
+    if (search.signal.aborted) return;
+    storageSet(LAST_SEARCH_KEY, home);
+    Object.assign(state, {
+      home, nearby: nearby.species, offline: null, selected: null,
+      results: new Map(), failed: new Set(), loading: new Set(), picked: new Set(),
+    });
+    $('data-timestamp').textContent = `Updated at ${formatTime(new Date())}`;
+    loading.style.display = 'none';
+    moveHome();
+    render({ fit: false });
+    loadMissingSpecies();
+  } catch (error) {
+    if (search.signal.aborted) return;
+    console.error('Error loading bird data:', error);
+    if (!restoreSnapshot(error)) {
+      loading.innerHTML = `
+        <div class="error">
+          <div>Error loading bird data</div>
+          <div style="font-size: 14px; margin-top: 10px;">${escapeHtml(error.message)}</div>
+        </div>`;
+    }
+  } finally {
+    $('map').classList.remove('loading');
+  }
+}
+
+// Last results, so the app still shows something with no signal. One snapshot covers
+// both lists, since species results don't depend on the list.
+function saveSnapshot() {
+  if (DEMO_MODE) return; // don't let fake data stand in for real results
+  storageSet(SNAPSHOT_KEY, {
+    savedAt: new Date().toISOString(),
+    home: state.home,
+    nearby: state.nearby,
+    lists: state.lists,
+    results: [...state.results.values()],
+  });
+}
+
+function restoreSnapshot(error) {
+  const saved = storageGet(SNAPSHOT_KEY);
+  if (!saved) return false;
+  const when = formatSavedAt(saved.savedAt);
+  Object.assign(state, {
+    home: saved.home, nearby: saved.nearby, lists: { ...saved.lists, ...state.lists },
+    results: new Map(saved.results.map((r) => [r.speciesCode, r])),
+    failed: new Set(), loading: new Set(), picked: new Set(), selected: null,
+    offline: `Couldn't reach eBird (${error.message}). Showing your last results, from ${when}.`,
+  });
+  $('data-timestamp').textContent = `Saved results from ${when}`;
+  $('loading').style.display = 'none';
+  moveHome();
+  render({ fit: true });
+  return true;
+}
+
+function formatTime(date) {
+  return date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+}
+
+function formatSavedAt(iso) {
+  const date = new Date(iso);
+  const sameDay = date.toDateString() === new Date().toDateString();
+  return sameDay
+    ? formatTime(date)
+    : `${date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}, ${formatTime(date)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Map
+// ---------------------------------------------------------------------------
+let map = null;
+let homeMarker = null;
+let userDot = null;
+let markers = [];
+
+function createMap(center) {
+  map = new maplibregl.Map({
+    container: 'map',
+    style: 'https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json',
+    center: [center.lng, center.lat],
+    zoom: 9,
+  });
+  map.addControl(new maplibregl.NavigationControl(), 'top-right');
+  map.on('click', onMapClick);
+}
+
+function moveHome() {
+  const { lat, lng } = state.home;
+  if (!homeMarker) {
+    const el = document.createElement('div');
+    el.className = 'home-marker';
+    homeMarker = new maplibregl.Marker({ element: el })
+      .setLngLat([lng, lat])
+      .setPopup(new maplibregl.Popup().setHTML(
+        '<b>Search Center</b><br><small>Click anywhere on map to search from new location</small>'))
+      .addTo(map);
+  }
+  homeMarker.setLngLat([lng, lat]);
+  map.jumpTo({ center: [lng, lat] });
+}
+
+function onMapClick(e) {
+  if (e.originalEvent.target.closest('.maplibregl-marker')) return; // popup handles it
+  if (map.getContainer().querySelector('.maplibregl-popup')) return; // click just closes it
+  const lat = e.lngLat.lat.toFixed(4);
+  const lng = e.lngLat.lng.toFixed(4);
+  if (!confirm(`Search for birds near this location?\n\nLatitude: ${lat}\nLongitude: ${lng}\n\nThis will fetch new data from eBird.`)) {
+    return;
+  }
+  searchAt(Number(lat), Number(lng), `Searching for birds near ${lat}, ${lng}...`);
+}
+
+// Badge color buckets by species count
+function colorForCount(n) {
+  if (n >= 5) return '#e74c3c'; // red
+  if (n >= 3) return '#f39c12'; // orange
+  if (n === 2) return '#3498db'; // blue
+  return '#9b59b6';             // purple
+}
+
+function checkButton(code, name) {
+  return `<button class="check-btn" title="Mark as seen"
+    data-species-code="${escapeHtml(code)}" data-species-name="${escapeHtml(name)}">✓</button>`;
+}
+
+function buildPopupHtml(location) {
+  const rows = location.species.map((s) => `
+    <div class="species-item species-row">
+      <div class="species-text">
+        <div class="species-name">
+          <a href="https://ebird.org/species/${encodeURIComponent(s.speciesCode)}" target="_blank">${escapeHtml(s.commonName)}</a>
+        </div>
+        <div class="species-details">
+          ${escapeHtml(s.count)} seen on ${escapeHtml(s.date)}
+          ${s.subId ? ` • <a href="https://ebird.org/checklist/${encodeURIComponent(s.subId)}" target="_blank">View checklist</a>` : ''}
+        </div>
+      </div>
+      ${checkButton(s.speciesCode, s.commonName)}
+    </div>`).join('');
+  const hotspotLink = location.locId
+    ? `<a href="https://ebird.org/hotspot/${encodeURIComponent(location.locId)}" target="_blank" class="hotspot-link">🔗 View hotspot on eBird</a>`
+    : '';
+  return `
+    <div class="location-popup">
+      <h3>${escapeHtml(location.name)}</h3>
+      <div class="info">${location.distance} mi away • ${location.speciesCount} species ${hotspotLink}</div>
+      <div class="species-list">${rows}</div>
+    </div>`;
+}
+
+function createHotspotMarker(location) {
+  const el = document.createElement('div');
+  el.className = 'hotspot-badge';
+  el.style.backgroundColor = colorForCount(location.speciesCount);
+  el.textContent = location.speciesCount;
+  el.title = location.name;
+  el.style.zIndex = location.speciesCount; // richer hotspots sit on top
+  const marker = new maplibregl.Marker({ element: el })
+    .setLngLat([location.lng, location.lat])
+    .setPopup(new maplibregl.Popup({ offset: 16 }).setHTML(buildPopupHtml(location)))
+    .addTo(map);
+  return { marker, element: el, species: new Set(location.species.map((s) => s.speciesCode)) };
+}
+
+// With a species selected, hide the badges of hotspots that don't have it
+function applyHighlight() {
+  markers.forEach(({ marker, element, species }) => {
+    const hide = !!state.selected && !species.has(state.selected);
+    element.classList.toggle('filtered-out', hide);
+    if (hide && marker.getPopup()?.isOpen()) marker.togglePopup();
+  });
+  document.querySelectorAll('#species-list .species-item').forEach((i) => {
+    i.classList.toggle('active', i.dataset.speciesCode === state.selected);
+  });
+  $('clear-filter').classList.toggle('visible', !!state.selected);
+}
+
+function selectSpecies(code) {
+  state.selected = state.selected === code ? null : code;
+  applyHighlight();
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+let renderTimer = null;
+let pendingFit = false;
+
+// Species arrive one at a time; coalesce re-renders, and don't rebuild markers out from
+// under an open popup.
+function scheduleRender({ fit = false } = {}) {
+  pendingFit ||= fit;
+  clearTimeout(renderTimer);
+  renderTimer = setTimeout(() => {
+    if (map?.getContainer().querySelector('.maplibregl-popup')) {
+      scheduleRender();
+      return;
+    }
+    const doFit = pendingFit;
+    pendingFit = false;
+    render({ fit: doFit });
+  }, 250);
+}
+
+function currentLocations() {
+  const codes = visibleCodes();
+  const results = [...codes].map((c) => state.results.get(c)).filter(Boolean);
+  return filterLocations(buildLocations(state.home, results), { days: state.days });
+}
+
+function render({ fit = false } = {}) {
+  if (!state.home) return;
+  const locations = currentLocations();
+
+  markers.forEach(({ marker }) => marker.remove());
+  markers = locations.map(createHotspotMarker);
+
+  renderSpeciesList(locations);
+  renderStatus();
+  renderPicker();
+  applyHighlight();
+
+  if (fit && locations.length) {
+    const bounds = new maplibregl.LngLatBounds();
+    locations.forEach((loc) => bounds.extend([loc.lng, loc.lat]));
+    bounds.extend([state.home.lng, state.home.lat]);
+    map.fitBounds(bounds, { padding: 50, maxZoom: 12 });
+  }
+}
+
+function renderSpeciesList(locations) {
+  const bySpecies = new Map();
+  for (const loc of locations) {
+    for (const s of loc.species) {
+      const e = bySpecies.get(s.speciesCode) ?? { code: s.speciesCode, name: s.commonName, count: 0 };
+      e.count++;
+      bySpecies.set(s.speciesCode, e);
+    }
+  }
+  // Picked species with nothing in the window still get a row, so the pick is visible
+  for (const code of state.picked) {
+    if (!bySpecies.has(code)) {
+      const name = state.nearby.find((s) => s.speciesCode === code)?.comName ?? code;
+      bySpecies.set(code, { code, name, count: 0 });
+    }
+  }
+  const sorted = [...bySpecies.values()].sort((a, b) =>
+    state.picked.has(b.code) - state.picked.has(a.code) || b.count - a.count || a.name.localeCompare(b.name));
+
+  $('species-list').innerHTML = sorted.map((s) => {
+    const picked = state.picked.has(s.code);
+    let detail;
+    if (state.loading.has(s.code)) detail = 'Loading…';
+    else if (s.count === 0) detail = `No reports in the last ${state.days} days`;
+    else detail = `${s.count} location${s.count > 1 ? 's' : ''}`;
+    return `
+      <div class="species-item species-row${picked ? ' picked' : ''}" data-species-code="${escapeHtml(s.code)}">
+        <div class="species-text">
+          <div class="name">${picked ? '📌 ' : ''}${escapeHtml(s.name)}</div>
+          <div class="count">${detail}</div>
+        </div>
+        ${picked
+          ? `<button class="unpick-btn" title="Remove from map" data-species-code="${escapeHtml(s.code)}">✕</button>`
+          : checkButton(s.code, s.name)}
+      </div>`;
+  }).join('');
+}
+
+// Progress while species load, and a retry for any that gave up
+function renderStatus() {
+  const box = $('data-warning');
+  box.innerHTML = '';
+  const total = visibleCodes().size;
+  let text = null;
+  let retry = false;
+  if (state.offline) {
+    text = `⚠️ ${state.offline}`;
+  } else if (state.loading.size) {
+    text = `Loading species ${total - state.loading.size} of ${total}…`;
+  } else if (state.failed.size) {
+    text = `⚠️ ${state.failed.size} species couldn't be loaded from eBird (likely the rate limit).`;
+    retry = true;
+  }
+  box.style.display = text ? 'block' : 'none';
+  box.classList.toggle('progress', !!state.loading.size && !state.offline);
+  if (!text) return;
+  const div = document.createElement('div');
+  div.textContent = text;
+  box.appendChild(div);
+  if (retry) {
+    const btn = document.createElement('button');
+    btn.id = 'load-more-btn';
+    btn.textContent = 'Retry';
+    btn.addEventListener('click', () => {
+      state.failed.clear();
+      loadMissingSpecies();
+    });
+    box.appendChild(btn);
+  }
+  const notice = $('map-notice');
+  notice.style.display = state.offline ? 'block' : 'none';
+  notice.textContent = state.offline ? '📴 Offline: showing saved results' : '';
+}
+
+// Datalist of every species reported nearby, including ones already on your list
+let pickerFor = null;
+function renderPicker() {
+  if (pickerFor === state.nearby) return;
+  pickerFor = state.nearby;
+  const names = state.nearby.map((s) => s.comName).sort((a, b) => a.localeCompare(b));
+  $('species-picker-options').innerHTML = names.map((n) => `<option value="${escapeHtml(n)}">`).join('');
+  $('species-picker').placeholder = `Find any of ${names.length} species…`;
+}
+
+function pickSpecies(name) {
+  const species = state.nearby.find((s) => s.comName.toLowerCase() === name.trim().toLowerCase());
+  if (!species) return false;
+  state.picked.add(species.speciesCode);
+  state.selected = species.speciesCode;
+  render();
+  loadMissingSpecies().then(() => {
+    if (state.selected === species.speciesCode) render({ fit: true });
+  });
+  return true;
+}
+
+function renderSeenList() {
+  const entries = Object.entries(seenSpecies)
+    .sort((a, b) => b[1].checkedAt.localeCompare(a[1].checkedAt));
+  $('seen-section').style.display = entries.length ? 'block' : 'none';
+  $('seen-title').textContent = `Seen (${entries.length})`;
+  $('seen-list').innerHTML = entries.map(([code, { name }]) => `
+    <div class="seen-item">
+      <span>${escapeHtml(name)}</span>
+      <button class="undo-seen" data-species-code="${escapeHtml(code)}">Undo</button>
+    </div>`).join('');
+}
+
+function setSeen(code, name, seen) {
+  if (seen) seenSpecies[code] = { name, checkedAt: new Date().toISOString() };
+  else delete seenSpecies[code];
+  storageSet(SEEN_KEY, seenSpecies);
+  if (state.selected === code && seen) state.selected = null;
+  renderSeenList();
+  render();
+  if (!seen) loadMissingSpecies(); // un-checking may need a species we skipped
+}
+
+// ---------------------------------------------------------------------------
+// Location
+// ---------------------------------------------------------------------------
+let lastKnownPosition = null;
+let watchId = null;
+
+function geoErrorMessage(err) {
+  if (err.code === err.PERMISSION_DENIED) {
+    return 'Location access is blocked. Allow location for this site to search near you.';
+  }
+  if (err.code === err.TIMEOUT) return 'Timed out finding your location.';
+  return 'Could not determine your location.';
+}
+
+function getCurrentPosition() {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) {
+      reject(new Error('Location is not available in this browser.'));
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const p = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        setUserPosition(p);
+        startWatchingPosition();
+        resolve(p);
+      },
+      (err) => reject(new Error(geoErrorMessage(err))),
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 },
+    );
+  });
+}
+
+// Once we have permission, keep the "you are here" dot current while the app is open
+function startWatchingPosition() {
+  if (watchId !== null) return;
+  watchId = navigator.geolocation.watchPosition(
+    (pos) => setUserPosition({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
+    () => {}, // keep the last known dot on errors
+    { enableHighAccuracy: true, maximumAge: 30000 },
+  );
+}
+
+function setUserPosition(p) {
+  lastKnownPosition = p;
+  if (!map) return;
+  if (!userDot) {
+    const el = document.createElement('div');
+    el.className = 'user-dot';
+    el.style.zIndex = 1000; // above badges and the search center; taps pass through
+    userDot = new maplibregl.Marker({ element: el }).setLngLat([p.lng, p.lat]).addTo(map);
+  }
+  userDot.setLngLat([p.lng, p.lat]);
+}
+
+// Where to search on startup: near you if the location comes back quickly,
+// otherwise the last place searched, otherwise the default.
+async function startingLocation() {
+  try {
+    return await Promise.race([
+      getCurrentPosition(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Location took too long')), 8000)),
+    ]);
+  } catch (e) {
+    console.warn('Starting without device location:', e.message);
+    return storageGet(LAST_SEARCH_KEY) || DEFAULT_CENTER;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Wiring
+// ---------------------------------------------------------------------------
+function toggleSidebar() {
+  $('sidebar').classList.toggle('active');
+  $('sidebar-backdrop').classList.toggle('active');
+  $('sidebar-toggle').classList.toggle('active');
+}
+
+async function switchList(listType) {
+  if (listType === state.listType) return;
+  state.listType = listType;
+  document.querySelectorAll('.toggle-option').forEach((opt) => {
+    opt.classList.toggle('active', opt.dataset.listType === listType);
+  });
+  document.querySelector('#sidebar-header-text h2').textContent =
+    listType === 'life' ? 'Species Nearby (Life List)' : 'Species Nearby (Year List)';
+  try {
+    await getList(listType);
+  } catch (error) {
+    alert(`Couldn't load the ${listType} list: ${error.message}`);
+    return;
+  }
+  render({ fit: true });
+  if (!state.offline) loadMissingSpecies(); // only species not already loaded
+}
+
+function wireUi() {
+  $('sidebar-toggle').addEventListener('click', toggleSidebar);
+  $('sidebar-backdrop').addEventListener('click', toggleSidebar);
+
+  // Legend: collapsed by default on mobile, tap the heading to expand/collapse
+  const legend = document.querySelector('.legend');
+  if (window.innerWidth < 768) legend.classList.add('collapsed');
+  legend.querySelector('h4').addEventListener('click', () => legend.classList.toggle('collapsed'));
+
+  // One delegated handler for check-offs, undo, and unpick (capture phase, so the
+  // species-row click doesn't also fire)
+  document.addEventListener('click', (e) => {
+    const check = e.target.closest('.check-btn');
+    if (check) {
+      e.stopPropagation();
+      setSeen(check.dataset.speciesCode, check.dataset.speciesName, true);
+      return;
+    }
+    const undo = e.target.closest('.undo-seen');
+    if (undo) {
+      setSeen(undo.dataset.speciesCode, null, false);
+      return;
+    }
+    const unpick = e.target.closest('.unpick-btn');
+    if (unpick) {
+      e.stopPropagation();
+      state.picked.delete(unpick.dataset.speciesCode);
+      if (state.selected === unpick.dataset.speciesCode) state.selected = null;
+      render();
+      return;
+    }
+    if (e.target.id === 'clear-seen' && confirm('Clear all checked-off species?')) {
+      seenSpecies = {};
+      storageSet(SEEN_KEY, seenSpecies);
+      renderSeenList();
+      render();
+      loadMissingSpecies();
+    }
+  }, true);
+
+  $('species-list').addEventListener('click', (e) => {
+    const item = e.target.closest('.species-item');
+    if (!item) return;
+    selectSpecies(item.dataset.speciesCode);
+    if (window.innerWidth < 768) toggleSidebar(); // show the map on mobile
+  });
+
+  $('clear-filter').addEventListener('click', () => selectSpecies(null));
+
+  document.querySelectorAll('.toggle-option').forEach((opt) => {
+    opt.addEventListener('click', () => switchList(opt.dataset.listType));
+  });
+
+  $('days-slider').addEventListener('input', (e) => {
+    state.days = parseInt(e.target.value, 10);
+    $('days-filter-value').textContent = state.days;
+    render({ fit: true });
+  });
+
+  $('species-picker-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const input = $('species-picker');
+    if (pickSpecies(input.value)) {
+      input.value = '';
+      if (window.innerWidth < 768) toggleSidebar();
+    } else {
+      input.setCustomValidity('Pick a species from the list');
+      input.reportValidity();
+    }
+  });
+  $('species-picker').addEventListener('input', (e) => e.target.setCustomValidity(''));
+
+  const nearMeBtn = $('near-me-btn');
+  nearMeBtn.addEventListener('click', async () => {
+    const label = nearMeBtn.textContent;
+    nearMeBtn.disabled = true;
+    nearMeBtn.textContent = '📍 Finding you...';
+    try {
+      const pos = await getCurrentPosition();
+      await searchAt(pos.lat, pos.lng, 'Searching for birds near you...');
+    } catch (error) {
+      alert(error.message); // location errors; searchAt handles its own
+    } finally {
+      nearMeBtn.disabled = false;
+      nearMeBtn.textContent = label;
+    }
+  });
+
+  $('map-notice').addEventListener('click', (e) => { e.currentTarget.style.display = 'none'; });
+}
+
+async function main() {
+  if (DEMO_MODE) {
+    document.title = '[DEMO] ' + document.title;
+    const badge = document.createElement('div');
+    badge.id = 'demo-badge';
+    badge.textContent = 'DEMO DATA';
+    document.body.appendChild(badge);
+  }
+
+  wireUi();
+  renderSeenList();
+  $('loading').textContent = 'Finding your location...';
+  const start = await startingLocation();
+  createMap(start);
+  if (lastKnownPosition) setUserPosition(lastKnownPosition);
+  searchAt(start.lat, start.lng);
+
+  // Installable app / offline support (not available when opened from disk)
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    navigator.serviceWorker.register('sw.js')
+      .catch((e) => console.warn('Service worker registration failed:', e));
+  }
+}
+
+main();

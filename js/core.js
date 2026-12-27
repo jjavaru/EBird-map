@@ -1,0 +1,138 @@
+// Pure client logic: no DOM, no globals, so it runs (and is tested) under Node too.
+
+/** Round a search point so nearby searches hit the same cached API responses (~1 km). */
+export function roundPoint({ lat, lng }) {
+  return { lat: Math.round(Number(lat) * 100) / 100, lng: Math.round(Number(lng) * 100) / 100 };
+}
+
+/**
+ * Is a species on a list? Matches scientific name (stable across eBird's yearly
+ * common-name changes) with common name as a fallback.
+ */
+export function makeListMatcher({ sciNames = [], comNames = [] } = {}) {
+  const sci = new Set(sciNames);
+  const com = new Set(comNames);
+  return (species) => sci.has(species.sciName) || com.has(species.comName);
+}
+
+/** Species reported nearby that aren't on the list, most widespread first. */
+export function computeTargets(nearbySpecies, list) {
+  const onList = makeListMatcher(list);
+  return nearbySpecies
+    .filter((s) => !onList(s))
+    .sort((a, b) => b.locCount - a.locCount || a.comName.localeCompare(b.comName));
+}
+
+export function distanceMiles(lat1, lon1, lat2, lon2) {
+  const R = 3959;
+  const toRad = (x) => (x * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+/**
+ * Turn per-species sightings into hotspots for the map.
+ * speciesResults: iterable of { speciesCode, comName, sightings: [{ locId, locName, lat, lng, date, count, subId }] }
+ * Returns hotspots sorted by species count, then distance.
+ */
+export function buildLocations(home, speciesResults) {
+  const byLocId = new Map();
+  for (const { speciesCode, comName, sightings } of speciesResults) {
+    for (const s of sightings) {
+      let loc = byLocId.get(s.locId);
+      if (!loc) {
+        loc = {
+          locId: s.locId,
+          name: s.locName || s.locId,
+          lat: s.lat,
+          lng: s.lng,
+          distance: Math.round(distanceMiles(home.lat, home.lng, s.lat, s.lng) * 10) / 10,
+          species: [],
+        };
+        byLocId.set(s.locId, loc);
+      }
+      loc.species.push({
+        commonName: comName,
+        speciesCode,
+        count: s.count ?? "?",
+        date: s.date,
+        subId: s.subId,
+      });
+    }
+  }
+  return [...byLocId.values()]
+    .map((loc) => ({ ...loc, speciesCount: loc.species.length }))
+    .sort((a, b) => b.speciesCount - a.speciesCount || a.distance - b.distance);
+}
+
+// eBird dates look like "2026-05-16 14:01"; make them ISO so every browser parses them
+export function parseEbirdDate(str) {
+  return new Date(String(str).replace(" ", "T"));
+}
+
+/** Keep sightings from the last `days` days that pass `keep`; drop hotspots left empty. */
+export function filterLocations(locations, { days, keep = () => true, now = new Date() }) {
+  const cutoff = new Date(now);
+  cutoff.setDate(cutoff.getDate() - days);
+  return locations
+    .map((loc) => {
+      const species = loc.species.filter((s) => parseEbirdDate(s.date) >= cutoff && keep(s));
+      return species.length ? { ...loc, species, speciesCount: species.length } : null;
+    })
+    .filter(Boolean);
+}
+
+export class HttpError extends Error {
+  constructor(status, message, retryAfterSeconds = null) {
+    super(message);
+    this.name = "HttpError";
+    this.status = status;
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Call fn, retrying when it throws a 429 (or a network/5xx error), with exponential
+ * backoff that honours Retry-After. Other errors (e.g. 400) are thrown straight away.
+ */
+export async function withRetry(fn, { retries = 3, baseDelayMs = 1000, wait = sleep, signal } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      const retryable = !(error instanceof HttpError) || error.status === 429 || error.status >= 500;
+      if (!retryable || attempt >= retries || signal?.aborted) throw error;
+      const delay = error.retryAfterSeconds != null
+        ? error.retryAfterSeconds * 1000
+        : baseDelayMs * 2 ** attempt;
+      await wait(delay);
+    }
+  }
+}
+
+/**
+ * Run worker over items with at most `limit` in flight. Results are reported through
+ * onSettled as each finishes, so the UI can fill in progressively. Never rejects;
+ * stops starting new work once signal is aborted.
+ */
+export async function runLimited(items, limit, worker, { onSettled = () => {}, signal } = {}) {
+  let next = 0;
+  async function lane() {
+    while (next < items.length && !signal?.aborted) {
+      const item = items[next++];
+      let result = null, error = null;
+      try {
+        result = await worker(item);
+      } catch (e) {
+        error = e;
+      }
+      if (signal?.aborted) return; // a newer search took over; drop stale results
+      onSettled(item, error, result);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
+}
