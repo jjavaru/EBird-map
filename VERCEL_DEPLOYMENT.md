@@ -11,7 +11,6 @@ icons/                         # App icons (icon.svg is the source for the PNGs)
 api/birds.js                   # Vercel serverless function (eBird API logic)
 ebird_world_life_list.csv      # Life list export (read by the API, not served)
 ebird_world_year_list.csv      # Year list export (read by the API, not served)
-photoCount/                    # Separate script: species that still need a photo
 vercel.json                    # Routes: only the app files above and /api are public
 ```
 
