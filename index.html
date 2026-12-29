@@ -638,11 +638,19 @@
     }
     #species-picker-form {
       display: flex;
+      flex-wrap: wrap;
       gap: 6px;
       padding: 10px 20px;
       background: #34495e;
       border-bottom: 1px solid #2c3e50;
       flex-shrink: 0;
+    }
+    #species-region {
+      flex-basis: 100%;
+      padding: 5px 6px;
+      border: none;
+      border-radius: 4px;
+      font-size: 14px;
     }
     #species-picker {
       flex: 1;
@@ -721,8 +729,9 @@
       <input type="range" id="days-slider" min="1" max="7" value="7" step="1">
     </div>
 
-    <!-- Show any species reported nearby, even one already on your list -->
+    <!-- Show any species reported nearby or state-wide, even one already on your list -->
     <form id="species-picker-form" autocomplete="off">
+      <select id="species-region" aria-label="Where to search"></select>
       <input id="species-picker" list="species-picker-options" placeholder="Find a species nearby…" aria-label="Find a species">
       <datalist id="species-picker-options"></datalist>
       <button type="submit">Show</button>

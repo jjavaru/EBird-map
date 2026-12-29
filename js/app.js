@@ -13,7 +13,9 @@ const SPECIES_CONCURRENCY = 3;
 const DEFAULT_CENTER = { lat: 39.95, lng: -82.99 }; // Columbus, OH
 const SEEN_KEY = 'ebird-map.seenSpecies';
 const LAST_SEARCH_KEY = 'ebird-map.lastSearch';
-const SNAPSHOT_KEY = 'ebird-map.lastResults.v2';
+const SNAPSHOT_KEY = 'ebird-map.lastResults.v3';
+const PICKER_REGION_KEY = 'ebird-map.pickerRegion';
+const REGION_DAYS = 30; // state-wide searches look back this far (eBird's max)
 
 // Demo mode: fake data from demo-data.js, no API calls. Use ?demo in the URL
 // (or open index.html straight from disk).
@@ -30,10 +32,14 @@ const state = {
   home: null,               // rounded search center
   nearby: [],               // /api/nearby species for home
   lists: {},                // listType -> { sciNames, comNames }
-  results: new Map(),       // speciesCode -> { speciesCode, comName, sightings }
+  results: new Map(),       // resultKey(code) -> { speciesCode, comName, sightings }
   failed: new Set(),        // species codes whose request gave up
   loading: new Set(),       // species codes in flight
-  picked: new Set(),        // species the user asked for via the picker (shown even if on the list)
+  picked: new Map(),        // speciesCode -> { name, region } picked via the species search
+                            // (shown even if on the list); region null = within 50 km
+  pickerRegion: storageGet(PICKER_REGION_KEY) || '', // '' = within 50 km, else e.g. 'US-OH'
+  regions: [],              // [{ code, name }] for the state dropdown
+  regionSpecies: new Map(), // region -> species reported there in the last REGION_DAYS
   selected: null,           // species code highlighted on the map
   days: 7,
   offline: null,            // notice text when showing a saved snapshot
@@ -108,26 +114,49 @@ function currentTargets() {
 /** Species codes that belong on the map right now. */
 function visibleCodes() {
   const codes = new Set(currentTargets().map((s) => s.speciesCode).filter((c) => !isSeen(c)));
-  state.picked.forEach((c) => codes.add(c));
+  state.picked.forEach((_, c) => codes.add(c));
   return codes;
+}
+
+// A species picked state-wide is fetched (and cached) separately from the same species
+// within 50 km.
+function pickedRegion(code) {
+  return state.picked.get(code)?.region ?? null;
+}
+
+function resultKey(code) {
+  const region = pickedRegion(code);
+  return region ? `${region}:${code}` : code;
+}
+
+function speciesQuery(code) {
+  const region = pickedRegion(code);
+  return region
+    ? { code, region, back: REGION_DAYS }
+    : { code, lat: state.home.lat, lng: state.home.lng };
+}
+
+function regionName(code) {
+  return state.regions.find((r) => r.code === code)?.name ?? code;
 }
 
 /** Fetch any visible species we don't have yet, a few at a time. */
 async function loadMissingSpecies() {
   const search = state.search;
   const todo = [...visibleCodes()].filter(
-    (c) => !state.results.has(c) && !state.loading.has(c),
+    (c) => !state.results.has(resultKey(c)) && !state.loading.has(c),
   );
   if (!todo.length) return;
   todo.forEach((c) => { state.loading.add(c); state.failed.delete(c); });
   renderStatus();
 
-  const { lat, lng } = state.home;
+  // Work out keys up front: an unpick or re-pick while loading mustn't misfile a result
+  const keys = new Map(todo.map((c) => [c, resultKey(c)]));
   await runLimited(
     todo,
     SPECIES_CONCURRENCY,
     (code) => withRetry(
-      () => apiGet('species', { code, lat, lng }, { signal: search.signal }),
+      () => apiGet('species', speciesQuery(code), { signal: search.signal }),
       { signal: search.signal },
     ),
     {
@@ -138,7 +167,7 @@ async function loadMissingSpecies() {
           console.warn(`Could not load ${code}:`, error.message);
           state.failed.add(code);
         } else {
-          state.results.set(code, result);
+          state.results.set(keys.get(code), result);
         }
         scheduleRender();
       },
@@ -170,7 +199,7 @@ async function searchAt(lat, lng, loadingText = 'Loading bird data...') {
     storageSet(LAST_SEARCH_KEY, home);
     Object.assign(state, {
       home, nearby: nearby.species, offline: null, selected: null,
-      results: new Map(), failed: new Set(), loading: new Set(), picked: new Set(),
+      results: new Map(), failed: new Set(), loading: new Set(), picked: new Map(),
     });
     $('data-timestamp').textContent = `Updated at ${formatTime(new Date())}`;
     loading.style.display = 'none';
@@ -201,7 +230,7 @@ function saveSnapshot() {
     home: state.home,
     nearby: state.nearby,
     lists: state.lists,
-    results: [...state.results.values()],
+    results: [...state.results.entries()],
   });
 }
 
@@ -211,8 +240,8 @@ function restoreSnapshot(error) {
   const when = formatSavedAt(saved.savedAt);
   Object.assign(state, {
     home: saved.home, nearby: saved.nearby, lists: { ...saved.lists, ...state.lists },
-    results: new Map(saved.results.map((r) => [r.speciesCode, r])),
-    failed: new Set(), loading: new Set(), picked: new Set(), selected: null,
+    results: new Map(saved.results),
+    failed: new Set(), loading: new Set(), picked: new Map(), selected: null,
     offline: `Couldn't reach eBird (${error.message}). Showing your last results, from ${when}.`,
   });
   $('data-timestamp').textContent = `Saved results from ${when}`;
@@ -373,8 +402,10 @@ function scheduleRender({ fit = false } = {}) {
 
 function currentLocations() {
   const codes = visibleCodes();
-  const results = [...codes].map((c) => state.results.get(c)).filter(Boolean);
-  return filterLocations(buildLocations(state.home, results), { days: state.days });
+  const results = [...codes].map((c) => state.results.get(resultKey(c))).filter(Boolean);
+  // State-wide picks use their own 30-day window; everything else follows the slider
+  const days = (s) => (pickedRegion(s.speciesCode) ? REGION_DAYS : state.days);
+  return filterLocations(buildLocations(state.home, results), { days });
 }
 
 function render({ fit = false } = {}) {
@@ -389,9 +420,13 @@ function render({ fit = false } = {}) {
   renderPicker();
   applyHighlight();
 
-  if (fit && locations.length) {
+  // With a species selected, frame its hotspots rather than everything
+  const framed = state.selected
+    ? locations.filter((loc) => loc.species.some((s) => s.speciesCode === state.selected))
+    : locations;
+  if (fit && framed.length) {
     const bounds = new maplibregl.LngLatBounds();
-    locations.forEach((loc) => bounds.extend([loc.lng, loc.lat]));
+    framed.forEach((loc) => bounds.extend([loc.lng, loc.lat]));
     bounds.extend([state.home.lng, state.home.lat]);
     map.fitBounds(bounds, { padding: 50, maxZoom: 12 });
   }
@@ -407,21 +442,21 @@ function renderSpeciesList(locations) {
     }
   }
   // Picked species with nothing in the window still get a row, so the pick is visible
-  for (const code of state.picked) {
-    if (!bySpecies.has(code)) {
-      const name = state.nearby.find((s) => s.speciesCode === code)?.comName ?? code;
-      bySpecies.set(code, { code, name, count: 0 });
-    }
+  for (const [code, { name }] of state.picked) {
+    if (!bySpecies.has(code)) bySpecies.set(code, { code, name, count: 0 });
   }
   const sorted = [...bySpecies.values()].sort((a, b) =>
     state.picked.has(b.code) - state.picked.has(a.code) || b.count - a.count || a.name.localeCompare(b.name));
 
   $('species-list').innerHTML = sorted.map((s) => {
     const picked = state.picked.has(s.code);
+    const region = pickedRegion(s.code);
+    const where = region ? ` in ${regionName(region)}, last ${REGION_DAYS} days` : '';
     let detail;
     if (state.loading.has(s.code)) detail = 'Loading…';
-    else if (s.count === 0) detail = `No reports in the last ${state.days} days`;
-    else detail = `${s.count} location${s.count > 1 ? 's' : ''}`;
+    else if (state.failed.has(s.code)) detail = "Couldn't load";
+    else if (s.count === 0) detail = `No reports${where || ` in the last ${state.days} days`}`;
+    else detail = `${s.count} location${s.count > 1 ? 's' : ''}${where}`;
     return `
       <div class="species-item species-row${picked ? ' picked' : ''}" data-species-code="${escapeHtml(s.code)}">
         <div class="species-text">
@@ -471,24 +506,73 @@ function renderStatus() {
   notice.textContent = state.offline ? '📴 Offline: showing saved results' : '';
 }
 
-// Datalist of every species reported nearby, including ones already on your list
+// ---------------------------------------------------------------------------
+// Species search: any species within 50 km, or anywhere in a chosen state
+// ---------------------------------------------------------------------------
+function pickerSpecies() {
+  return state.pickerRegion ? state.regionSpecies.get(state.pickerRegion) : state.nearby;
+}
+
 let pickerFor = null;
 function renderPicker() {
-  if (pickerFor === state.nearby) return;
-  pickerFor = state.nearby;
-  const names = state.nearby.map((s) => s.comName).sort((a, b) => a.localeCompare(b));
+  const species = pickerSpecies();
+  if (pickerFor === species) return;
+  pickerFor = species;
+  const input = $('species-picker');
+  if (!species) {
+    $('species-picker-options').innerHTML = '';
+    input.placeholder = `Loading ${regionName(state.pickerRegion)} species…`;
+    return;
+  }
+  const names = species.map((s) => s.comName).sort((a, b) => a.localeCompare(b));
   $('species-picker-options').innerHTML = names.map((n) => `<option value="${escapeHtml(n)}">`).join('');
-  $('species-picker').placeholder = `Find any of ${names.length} species…`;
+  input.placeholder = `Find any of ${names.length} species…`;
+}
+
+function renderRegionOptions() {
+  const select = $('species-region');
+  select.innerHTML = '<option value="">Within 50 km</option>' + state.regions
+    .map((r) => `<option value="${escapeHtml(r.code)}">All of ${escapeHtml(r.name)}</option>`).join('');
+  select.value = state.pickerRegion;
+  if (select.value !== state.pickerRegion) select.value = state.pickerRegion = ''; // stale saved code
+}
+
+async function loadRegions() {
+  try {
+    state.regions = (await apiGet('regions', { country: 'US' })).regions;
+  } catch (error) {
+    console.warn('Could not load states for the species search:', error.message);
+  }
+  renderRegionOptions();
+}
+
+async function setPickerRegion(region) {
+  state.pickerRegion = region;
+  storageSet(PICKER_REGION_KEY, region);
+  renderPicker();
+  if (!region || state.regionSpecies.has(region)) return;
+  try {
+    const { species } = await withRetry(() => apiGet('nearby', { region, back: REGION_DAYS }));
+    state.regionSpecies.set(region, species);
+  } catch (error) {
+    console.warn(`Could not load species for ${region}:`, error.message);
+    $('species-picker').placeholder = `Couldn't load ${regionName(region)} species`;
+    return;
+  }
+  renderPicker();
 }
 
 function pickSpecies(name) {
-  const species = state.nearby.find((s) => s.comName.toLowerCase() === name.trim().toLowerCase());
+  const wanted = name.trim().toLowerCase();
+  const species = pickerSpecies()?.find((s) => s.comName.toLowerCase() === wanted);
   if (!species) return false;
-  state.picked.add(species.speciesCode);
-  state.selected = species.speciesCode;
+  const code = species.speciesCode;
+  state.picked.set(code, { name: species.comName, region: state.pickerRegion || null });
+  state.failed.delete(code);
+  state.selected = code;
   render();
   loadMissingSpecies().then(() => {
-    if (state.selected === species.speciesCode) render({ fit: true });
+    if (state.selected === code) render({ fit: true });
   });
   return true;
 }
@@ -682,6 +766,7 @@ function wireUi() {
     }
   });
   $('species-picker').addEventListener('input', (e) => e.target.setCustomValidity(''));
+  $('species-region').addEventListener('change', (e) => setPickerRegion(e.target.value));
 
   const nearMeBtn = $('near-me-btn');
   nearMeBtn.addEventListener('click', async () => {
@@ -718,6 +803,8 @@ async function main() {
   createMap(start);
   if (lastKnownPosition) setUserPosition(lastKnownPosition);
   searchAt(start.lat, start.lng);
+  renderRegionOptions();
+  loadRegions().then(() => setPickerRegion(state.pickerRegion));
 
   // Installable app / offline support (not available when opened from disk)
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {

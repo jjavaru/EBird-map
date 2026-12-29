@@ -1,9 +1,9 @@
-// GET /api/nearby?lat=&lng=&dist=
-// Every species reported near a point in the last 7 days: one eBird request.
-// Not filtered by life/year list, so the same response serves both lists, every user,
-// and the species picker. The client decides which ones are targets.
-import { isSpecies, recentObservationsNearby } from "../lib/ebird.js";
-import { apiHandler, CACHE_OBSERVATIONS, parsePoint, requireApiKey } from "../lib/http.js";
+// GET /api/nearby?lat=&lng=[&dist=]   every species reported within 50 km (last 7 days)
+// GET /api/nearby?region=US-OH&back=30 every species reported in a region
+// One eBird request either way. Not filtered by life/year list, so the same response
+// serves both lists, every user, and the species picker. The client picks targets.
+import { isSpecies, recentObservations } from "../lib/ebird.js";
+import { apiHandler, CACHE_OBSERVATIONS, parseScope, requireApiKey } from "../lib/http.js";
 
 export function summarizeNearby(observations) {
   const bySpecies = new Map();
@@ -24,8 +24,9 @@ export function summarizeNearby(observations) {
 }
 
 export default apiHandler(async (req, res) => {
-  const point = parsePoint(req.query);
-  const observations = await recentObservationsNearby(point, requireApiKey());
+  const scope = parseScope(req.query);
+  const observations = await recentObservations(scope, requireApiKey());
   res.setHeader("Cache-Control", CACHE_OBSERVATIONS);
-  res.status(200).json({ home: { lat: point.lat, lng: point.lng }, species: summarizeNearby(observations) });
+  const where = scope.region ? { region: scope.region } : { home: { lat: scope.lat, lng: scope.lng } };
+  res.status(200).json({ ...where, back: scope.back, species: summarizeNearby(observations) });
 });

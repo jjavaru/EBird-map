@@ -3,6 +3,10 @@
 // days slider always has something to show. Hotspots are placed around whatever point
 // is searched, so clicking the map to search elsewhere works too.
 //
+// State-wide searches (region=US-..) use the same hotspots spread 4x wider around a
+// fixed point per state, plus one far-off Great Kiskadee in Ohio that only a
+// state-wide search finds.
+//
 // URL options:
 //   ?demo            normal demo data
 //   ?demo=ratelimit  some species requests answer 429, to exercise retries and "Retry"
@@ -69,7 +73,7 @@ function daysAgo(n) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(7 + (n % 10))}:${pad((n * 17) % 60)}`;
 }
 
-function sightingsAround(lat, lng) {
+function sightingsAround(lat, lng, spread = 1) {
   const rows = [];
   HOTSPOTS.forEach(([locName, dLat, dLng, codes, ages], i) => {
     codes.forEach((code, j) => {
@@ -77,8 +81,8 @@ function sightingsAround(lat, lng) {
         speciesCode: code,
         locId: `Ldemo${i}`,
         locName,
-        lat: +(lat + dLat).toFixed(4),
-        lng: +(lng + dLng).toFixed(4),
+        lat: +(lat + dLat * spread).toFixed(4),
+        lng: +(lng + dLng * spread).toFixed(4),
         date: daysAgo(ages[j]),
         count: (i + j) % 4 === 0 ? null : (i + j) % 4,
         subId: `S${100000000 + i * 100 + j}`,
@@ -88,13 +92,31 @@ function sightingsAround(lat, lng) {
   return rows;
 }
 
+const REGIONS = [
+  { code: 'US-MI', name: 'Michigan' },
+  { code: 'US-OH', name: 'Ohio' },
+  { code: 'US-TX', name: 'Texas' },
+];
+const REGION_CENTERS = { 'US-MI': [44.3, -85.4], 'US-OH': [40.3, -82.8], 'US-TX': [31.0, -99.0] };
+const OHIO_KISKADEE = {
+  speciesCode: 'grekis', locId: 'Ldemo-kiskadee', locName: 'Demo Kiskadee Stakeout',
+  lat: 39.65, lng: -82.86, date: daysAgo(12), count: 1, subId: 'S199999999',
+};
+
+/** Sightings for a request: around lat/lng, or spread across a state. */
+function sightingsFor(params) {
+  const region = params.get('region');
+  if (!region) return sightingsAround(Number(params.get('lat')), Number(params.get('lng')));
+  const [lat, lng] = REGION_CENTERS[region] ?? [0, 0];
+  const rows = sightingsAround(lat, lng, 4).map((s) => ({ ...s, locId: `${s.locId}-${region}` }));
+  return region === 'US-OH' ? [...rows, OHIO_KISKADEE] : rows;
+}
+
 const json = (status, body) => ({ ok: status < 400, status, headers: new Headers(), json: async () => body });
 
 /** Stand-in for fetch(`/api/...`) in demo mode. */
 export async function demoFetch(url) {
   const { pathname, searchParams } = new URL(url, 'http://demo');
-  const lat = Number(searchParams.get('lat'));
-  const lng = Number(searchParams.get('lng'));
   await new Promise((r) => setTimeout(r, 150 + Math.random() * 250)); // mimic network latency
 
   if (pathname === '/api/list') {
@@ -105,9 +127,13 @@ export async function demoFetch(url) {
     });
   }
 
+  if (pathname === '/api/regions') {
+    return json(200, { country: 'US', regions: REGIONS });
+  }
+
   if (pathname === '/api/nearby') {
     const bySpecies = new Map();
-    for (const s of sightingsAround(lat, lng)) {
+    for (const s of sightingsFor(searchParams)) {
       const e = bySpecies.get(s.speciesCode) ?? {
         speciesCode: s.speciesCode,
         comName: SPECIES[s.speciesCode][0],
@@ -119,7 +145,10 @@ export async function demoFetch(url) {
       if (s.date > e.lastSeen) e.lastSeen = s.date;
       bySpecies.set(s.speciesCode, e);
     }
-    return json(200, { home: { lat, lng }, species: [...bySpecies.values()] });
+    const where = searchParams.has('region')
+      ? { region: searchParams.get('region') }
+      : { home: { lat: Number(searchParams.get('lat')), lng: Number(searchParams.get('lng')) } };
+    return json(200, { ...where, species: [...bySpecies.values()] });
   }
 
   if (pathname === '/api/species') {
@@ -131,7 +160,7 @@ export async function demoFetch(url) {
         return json(429, { error: 'eBird rate limit reached', code: 'rate_limited' });
       }
     }
-    const sightings = sightingsAround(lat, lng)
+    const sightings = sightingsFor(searchParams)
       .filter((s) => s.speciesCode === code)
       .map(({ speciesCode: _code, ...rest }) => rest);
     return json(200, { speciesCode: code, comName: SPECIES[code]?.[0] ?? null, sightings });

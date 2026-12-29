@@ -10,9 +10,12 @@ demo-data.js                   # Fake /api for demo mode (?demo, ?demo=ratelimit
 dev-server.mjs                 # Local server: static files + /api functions
 sw.js, manifest.webmanifest    # Installable app + offline support
 icons/                         # App icons (icon.svg is the source for the PNGs)
-api/nearby.js                  # GET /api/nearby?lat&lng       every species reported within 50 km (1 eBird call)
-api/species.js                 # GET /api/species?code&lat&lng where one species was reported (1 eBird call)
-api/list.js                    # GET /api/list?type=life|year  species names on a list (no eBird call)
+api/nearby.js                  # GET /api/nearby?lat&lng        every species reported within 50 km (1 eBird call)
+                               #     /api/nearby?region=US-OH&back=30   ...or in a state
+api/species.js                 # GET /api/species?code&lat&lng  where one species was reported (1 eBird call)
+                               #     /api/species?code&region=US-OH&back=30   ...or state-wide
+api/list.js                    # GET /api/list?type=life|year   species names on a list (no eBird call)
+api/regions.js                 # GET /api/regions?country=US    states for the dropdown (1 eBird call, cached a week)
 lib/                           # Shared server code: eBird client, CSV parsing, request helpers
 test/                          # node:test suites (npm test)
 ebird_world_life_list.csv      # Life list export (read by /api/list, not served)
@@ -30,8 +33,13 @@ vercel.json                    # Routes: only the app files above and /api are p
 No response depends on the user's list or checked-off species, so the browser and
 Vercel's CDN cache them (`max-age=600, s-maxage=900`; lat/lng are rounded to 0.01°
 so nearby searches share entries). Switching life ↔ year or undoing a check-off only
-fetches species that aren't loaded yet. The species picker can show any species in
-the nearby list, including ones already on your list.
+fetches species that aren't loaded yet.
+
+The species search shows any species, including ones already on your list. Its
+dropdown chooses where: **Within 50 km** (the nearby list above) or **All of <state>**,
+which offers every species reported in that state in the last 30 days and maps the
+chosen one state-wide. State-wide picks keep their 30-day window whatever the days
+slider says. The chosen state is remembered.
 
 ## Deploying to Vercel
 
@@ -70,6 +78,7 @@ npm install
 npm run dev         # http://localhost:3000/ — real eBird data (EBIRD_API_KEY in .env)
                     # http://localhost:3000/?demo — fake data, no eBird calls
                     # http://localhost:3000/?demo=ratelimit — fake 429s, to see retries
+                    # (demo "All of Ohio" has a Great Kiskadee only a state search finds)
 npm run check       # lint + tests (CI runs the same on every push/PR)
 npm run test:coverage
 ```

@@ -72,13 +72,20 @@ export function parseEbirdDate(str) {
   return new Date(String(str).replace(" ", "T"));
 }
 
-/** Keep sightings from the last `days` days that pass `keep`; drop hotspots left empty. */
+/**
+ * Keep sightings from the last `days` days that pass `keep`; drop hotspots left empty.
+ * `days` is a number, or a function of the sighting for per-species windows.
+ */
 export function filterLocations(locations, { days, keep = () => true, now = new Date() }) {
-  const cutoff = new Date(now);
-  cutoff.setDate(cutoff.getDate() - days);
+  const daysFor = typeof days === "function" ? days : () => days;
+  const cutoff = (d) => {
+    const c = new Date(now);
+    c.setDate(c.getDate() - d);
+    return c;
+  };
   return locations
     .map((loc) => {
-      const species = loc.species.filter((s) => parseEbirdDate(s.date) >= cutoff && keep(s));
+      const species = loc.species.filter((s) => parseEbirdDate(s.date) >= cutoff(daysFor(s)) && keep(s));
       return species.length ? { ...loc, species, speciesCount: species.length } : null;
     })
     .filter(Boolean);

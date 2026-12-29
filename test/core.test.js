@@ -118,3 +118,13 @@ test("runLimited stops starting work and drops results once aborted", async () =
   assert.deepEqual(started, [1, 2]);
   assert.deepEqual(settled, [1]);
 });
+
+test("filterLocations accepts a per-sighting days window", () => {
+  const now = new Date("2026-12-27T12:00:00");
+  const locations = [{ locId: "L1", species: [
+    { speciesCode: "near", date: "2026-12-10 08:00" },
+    { speciesCode: "state", date: "2026-12-10 08:00" },
+  ], speciesCount: 2 }];
+  const result = filterLocations(locations, { now, days: (s) => (s.speciesCode === "state" ? 30 : 7) });
+  assert.deepEqual(result[0].species.map((s) => s.speciesCode), ["state"]);
+});

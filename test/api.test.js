@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import nearby, { summarizeNearby } from "../api/nearby.js";
 import species from "../api/species.js";
 import list from "../api/list.js";
+import regions from "../api/regions.js";
 import { ebirdResponse, fakeReq, fakeRes, obs, stubFetch, withApiKey } from "./helpers.js";
 
 const point = { lat: "39.9612", lng: "-82.9988" };
@@ -118,5 +119,54 @@ test("/api/list serves names for each list type and rejects others", async () =>
 
   const bad = fakeRes();
   await list(fakeReq({ type: "../../etc/passwd" }), bad);
+  assert.equal(bad.statusCode, 400);
+});
+
+test("/api/species and /api/nearby accept a region and back instead of a point", async (t) => {
+  withApiKey(t);
+  const fetch = stubFetch(t, ebirdResponse(200, [obs()]), ebirdResponse(200, [obs()]));
+  const sp = fakeRes();
+  await species(fakeReq({ code: "grekis", region: "us-oh", back: "30" }), sp);
+  assert.equal(sp.statusCode, 200);
+  assert.equal(sp.body.sightings.length, 1);
+  const nb = fakeRes();
+  await nearby(fakeReq({ region: "US-OH", back: "30" }), nb);
+  assert.deepEqual([nb.body.region, nb.body.back, nb.body.home], ["US-OH", 30, undefined]);
+  const urls = fetch.mock.calls.map((c) => c.arguments[0]);
+  assert.match(urls[0], /\/data\/obs\/US-OH\/recent\/grekis\?back=30/);
+  assert.match(urls[1], /\/data\/obs\/US-OH\/recent\?back=30/);
+});
+
+test("region and back are validated", async (t) => {
+  withApiKey(t);
+  const fetch = stubFetch(t);
+  for (const query of [
+    { region: "Ohio" }, { region: "US-OH/../x" }, { region: "" },
+    { ...point, back: "0" }, { ...point, back: "31" }, { region: "US-OH", back: "2.5" },
+  ]) {
+    const res = fakeRes();
+    await species(fakeReq({ code: "grekis", ...query }), res);
+    assert.equal(res.statusCode, 400, JSON.stringify(query));
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("/api/regions returns sorted code/name pairs and caches for a week", async (t) => {
+  withApiKey(t);
+  const fetch = stubFetch(t, ebirdResponse(200, [
+    { code: "US-TX", name: "Texas", extra: 1 },
+    { code: "US-OH", name: "Ohio" },
+  ]));
+  const res = fakeRes();
+  await regions(fakeReq({}), res);
+  assert.match(fetch.mock.calls[0].arguments[0], /\/ref\/region\/list\/subnational1\/US$/);
+  assert.deepEqual(res.body, {
+    country: "US",
+    regions: [{ code: "US-OH", name: "Ohio" }, { code: "US-TX", name: "Texas" }],
+  });
+  assert.match(res.headers["cache-control"], /max-age=604800/);
+
+  const bad = fakeRes();
+  await regions(fakeReq({ country: "USA" }), bad);
   assert.equal(bad.statusCode, 400);
 });
