@@ -26,6 +26,9 @@ const REGION_DAYS = 30; // state-wide searches look back this far (eBird's max)
 const DEMO_MODE = new URLSearchParams(window.location.search).has('demo')
   || window.location.protocol === 'file:';
 
+// Experiment: ?notable=US-OH maps eBird's rare bird alert for a region, unfiltered
+const NOTABLE_REGION = new URLSearchParams(window.location.search).get('notable')?.toUpperCase() || null;
+
 const $ = (id) => document.getElementById(id);
 
 // ---------------------------------------------------------------------------
@@ -48,6 +51,7 @@ const state = {
   days: 7,
   offline: null,            // notice text when showing a saved snapshot
   search: null,             // AbortController for the current search
+  notable: null,            // { region, results, reportCount } in ?notable mode
 };
 
 // ---------------------------------------------------------------------------
@@ -226,6 +230,34 @@ async function searchAt(lat, lng, loadingText = 'Loading bird data...') {
   }
 }
 
+// ?notable=US-OH: eBird's rare bird alert for a region, mapped with no filtering at all
+// (duplicate reports, hybrids, unconfirmed and seen species all stay in).
+async function showNotable(region, start) {
+  for (const id of ['list-type-container', 'species-picker-form', 'near-me-btn']) $(id).style.display = 'none';
+  document.querySelector('#sidebar-header-text h2').textContent = `Notable: ${regionName(region)}`;
+  const loading = $('loading');
+  loading.style.display = 'block';
+  loading.textContent = `Loading notable birds in ${regionName(region)}...`;
+  try {
+    const { reports } = await withRetry(paced(pacer, () => apiGet('notable', { region, back: 7 })), { baseDelayMs: 0 });
+    const bySpecies = new Map();
+    for (const r of reports) {
+      const e = bySpecies.get(r.speciesCode) ?? { speciesCode: r.speciesCode, comName: r.comName, sightings: [] };
+      e.sightings.push(r);
+      bySpecies.set(r.speciesCode, e);
+    }
+    state.notable = { region, results: [...bySpecies.values()], reportCount: reports.length };
+    state.home = roundPoint(start);
+    $('data-timestamp').textContent = `Updated at ${formatTime(new Date())}`;
+    loading.style.display = 'none';
+    moveHome();
+    render({ fit: true });
+  } catch (error) {
+    loading.innerHTML = `<div class="error"><div>Error loading notable birds</div>
+      <div style="font-size: 14px; margin-top: 10px;">${escapeHtml(error.message)}</div></div>`;
+  }
+}
+
 // Last results, so the app still shows something with no signal. One snapshot covers
 // both lists, since species results don't depend on the list.
 function saveSnapshot() {
@@ -303,6 +335,7 @@ function moveHome() {
 }
 
 function onMapClick(e) {
+  if (state.notable) return; // the notable view is region-wide; no point searches
   if (e.originalEvent.target.closest('.maplibregl-marker')) return; // popup handles it
   if (map.getContainer().querySelector('.maplibregl-popup')) return; // click just closes it
   const lat = e.lngLat.lat.toFixed(4);
@@ -407,22 +440,32 @@ function scheduleRender({ fit = false } = {}) {
   }, 250);
 }
 
-function currentLocations() {
-  const codes = visibleCodes();
+function currentLocations(codes = visibleCodes()) {
+  if (state.notable) {
+    // Raw: every report row, nothing de-duplicated, seen species included
+    return filterLocations(buildLocations(state.home, state.notable.results), { days: state.days });
+  }
   const results = [...codes].map((c) => state.results.get(resultKey(c))).filter(Boolean);
   // State-wide picks use their own 30-day window; everything else follows the slider
   const days = (s) => (pickedRegion(s.speciesCode) ? REGION_DAYS : state.days);
   return filterLocations(buildLocations(state.home, results), { days });
 }
 
+// While any species is searched for, the map shows only those; the targets are still
+// counted (and kept loaded) so clearing the search brings them straight back.
+function targetsHidden() {
+  return state.picked.size > 0;
+}
+
 function render({ fit = false } = {}) {
   if (!state.home) return;
-  const locations = currentLocations();
+  const all = currentLocations();
+  const locations = targetsHidden() ? currentLocations(new Set(state.picked.keys())) : all;
 
   markers.forEach(({ marker }) => marker.remove());
   markers = locations.map(createHotspotMarker);
 
-  renderSpeciesList(locations);
+  renderSpeciesList(all);
   renderStatus();
   renderPicker();
   applyHighlight();
@@ -439,7 +482,28 @@ function render({ fit = false } = {}) {
   }
 }
 
+function renderNotableList(locations) {
+  const bySpecies = new Map();
+  for (const loc of locations) {
+    for (const s of loc.species) {
+      const e = bySpecies.get(s.speciesCode) ?? { code: s.speciesCode, name: s.commonName, count: 0, unit: 'report' };
+      e.count++;
+      bySpecies.set(s.speciesCode, e);
+    }
+  }
+  const rows = [...bySpecies.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  const reports = rows.reduce((n, r) => n + r.count, 0);
+  $('species-list').innerHTML =
+    `<h3 class="list-heading">Notable in ${escapeHtml(regionName(state.notable.region))} (${rows.length})
+       <span class="list-heading-detail">${reports} reports at ${locations.length} locations, last ${state.days} days, unfiltered</span></h3>` +
+    rows.map(speciesRow).join('');
+}
+
 function renderSpeciesList(locations) {
+  if (state.notable) {
+    renderNotableList(locations);
+    return;
+  }
   const bySpecies = new Map();
   for (const loc of locations) {
     for (const s of loc.species) {
@@ -464,13 +528,21 @@ function renderSpeciesList(locations) {
   const targetCount = targets.length + loadingTargets;
   const loadingNote = loadingTargets ? `, ${loadingTargets} still loading` : '';
 
+  let targetRows;
+  if (targetsHidden()) {
+    targetRows = `<div class="list-empty">Hidden while searched species are shown.
+      <button id="clear-picks" class="link-btn">Show them</button></div>`;
+  } else if (targets.length || loadingTargets) {
+    targetRows = targets.map(speciesRow).join('');
+  } else {
+    targetRows = '<div class="list-empty">None right now. Try a longer window or another spot.</div>';
+  }
+
   $('species-list').innerHTML =
     (searched.length ? `<h3 class="list-heading">Searched (${searched.length})</h3>${searched.map(speciesRow).join('')}` : '') +
     `<h3 class="list-heading">${label} (${targetCount})
        <span class="list-heading-detail">within 50 km, ${where}${loadingNote}</span></h3>` +
-    (targets.length || loadingTargets
-      ? targets.map(speciesRow).join('')
-      : '<div class="list-empty">None right now. Try a longer window or another spot.</div>');
+    targetRows;
 }
 
 function speciesRow(s) {
@@ -481,7 +553,7 @@ function speciesRow(s) {
   if (state.loading.has(s.code)) detail = 'Loading…';
   else if (state.failed.has(s.code)) detail = "Couldn't load";
   else if (s.count === 0) detail = `No reports${where || ` in the last ${state.days} days`}`;
-  else detail = `${s.count} location${s.count > 1 ? 's' : ''}${where}`;
+  else detail = `${s.count} ${s.unit ?? 'location'}${s.count > 1 ? 's' : ''}${where}`;
   return `
     <div class="species-item species-row${picked ? ' picked' : ''}" data-species-code="${escapeHtml(s.code)}">
       <div class="species-text">
@@ -557,7 +629,7 @@ function renderPicker() {
 function renderRegionOptions() {
   const select = $('species-region');
   select.innerHTML = '<option value="">Within 50 km</option>' + state.regions
-    .map((r) => `<option value="${escapeHtml(r.code)}">All of ${escapeHtml(r.name)}</option>`).join('');
+    .map((r) => `<option value="${escapeHtml(r.code)}">${escapeHtml(r.name)}</option>`).join('');
   select.value = state.pickerRegion;
   if (select.value !== state.pickerRegion) select.value = state.pickerRegion = ''; // stale saved code
 }
@@ -749,7 +821,14 @@ function wireUi() {
       e.stopPropagation();
       state.picked.delete(unpick.dataset.speciesCode);
       if (state.selected === unpick.dataset.speciesCode) state.selected = null;
-      render();
+      render({ fit: state.picked.size === 0 });
+      return;
+    }
+    if (e.target.id === 'clear-picks') {
+      e.stopPropagation();
+      state.picked.clear();
+      state.selected = null;
+      render({ fit: true });
       return;
     }
     if (e.target.id === 'clear-seen' && confirm('Clear all checked-off species?')) {
@@ -828,6 +907,11 @@ async function main() {
   const start = await startingLocation();
   createMap(start);
   if (lastKnownPosition) setUserPosition(lastKnownPosition);
+  if (NOTABLE_REGION) {
+    await loadRegions();
+    showNotable(NOTABLE_REGION, start);
+    return;
+  }
   searchAt(start.lat, start.lng);
   renderRegionOptions();
   loadRegions().then(() => setPickerRegion(state.pickerRegion));

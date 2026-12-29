@@ -131,6 +131,16 @@ export async function demoFetch(url) {
     return json(200, { country: 'US', regions: REGIONS });
   }
 
+  if (pathname === '/api/notable') {
+    // Every demo sighting in the state, each reported on two or three checklists
+    const reports = sightingsFor(searchParams).flatMap((s, i) =>
+      Array.from({ length: 2 + (i % 2) }, (_, k) => ({
+        ...s, subId: `${s.subId}${k}`, comName: SPECIES[s.speciesCode][0], sciName: SPECIES[s.speciesCode][1],
+        reviewed: k === 0, valid: k === 0,
+      })));
+    return json(200, { region: searchParams.get('region'), back: 7, reports });
+  }
+
   if (pathname === '/api/nearby') {
     const bySpecies = new Map();
     for (const s of sightingsFor(searchParams)) {

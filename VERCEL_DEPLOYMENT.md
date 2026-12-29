@@ -15,6 +15,7 @@ api/nearby.js                  # GET /api/nearby?lat&lng        every species re
 api/species.js                 # GET /api/species?code&lat&lng  where one species was reported (1 eBird call)
                                #     /api/species?code&region=US-OH&back=30   ...or state-wide
 api/list.js                    # GET /api/list?type=life|year   species names on a list (no eBird call)
+api/notable.js                 # GET /api/notable?region=US-OH    eBird rare bird alert, unfiltered (experiment)
 api/regions.js                 # GET /api/regions?country=US    states for the dropdown (1 eBird call, cached a week)
 lib/                           # Shared server code: eBird client, CSV parsing, request helpers
 test/                          # node:test suites (npm test)
@@ -39,7 +40,13 @@ The species search shows any species, including ones already on your list. Its
 dropdown chooses where: **Within 50 km** (the nearby list above) or **All of <state>**,
 which offers every species reported in that state in the last 30 days and maps the
 chosen one state-wide. State-wide picks keep their 30-day window whatever the days
-slider says. The chosen state is remembered.
+slider says. The chosen state is remembered. While any species is searched for, the
+map shows only those; "Show them" (or removing the last one) brings the targets back.
+
+**Experiment:** `/?notable=US-OH` maps eBird's rare bird alert for a state over the
+last 7 days with no filtering: every distinct report (several checklists reporting
+one bird each count), hybrids, unconfirmed reports and species you've seen. Badges
+count reports, not species. Works with `?demo&notable=US-OH` too.
 
 ## Deploying to Vercel
 

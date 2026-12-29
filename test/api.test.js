@@ -4,6 +4,7 @@ import nearby, { summarizeNearby } from "../api/nearby.js";
 import species from "../api/species.js";
 import list from "../api/list.js";
 import regions from "../api/regions.js";
+import notable from "../api/notable.js";
 import { ebirdResponse, fakeReq, fakeRes, obs, stubFetch, withApiKey } from "./helpers.js";
 
 const point = { lat: "39.9612", lng: "-82.9988" };
@@ -169,4 +170,20 @@ test("/api/regions returns sorted code/name pairs and caches for a week", async 
   const bad = fakeRes();
   await regions(fakeReq({ country: "USA" }), bad);
   assert.equal(bad.statusCode, 400);
+});
+
+test("/api/notable passes every report through, duplicates included, without observer names", async (t) => {
+  withApiKey(t);
+  const fetch = stubFetch(t, ebirdResponse(200, [
+    obs({ subId: "S1", obsReviewed: true, obsValid: true, userDisplayName: "Someone" }),
+    obs({ subId: "S2" }),
+    obs({ speciesCode: "x1", comName: "Mallard x American Black Duck (hybrid)" }),
+  ]));
+  const res = fakeRes();
+  await notable(fakeReq({ region: "US-OH" }), res);
+  assert.match(fetch.mock.calls[0].arguments[0], /\/data\/obs\/US-OH\/recent\/notable\?back=7&includeProvisional=true&detail=simple$/);
+  assert.equal(res.body.reports.length, 3);
+  assert.deepEqual(res.body.reports.map((r) => [r.subId, r.reviewed, r.valid]), [["S1", true, true], ["S2", false, false], ["S1", false, false]]);
+  assert.ok(!JSON.stringify(res.body).includes("Someone"));
+  assert.equal(res.body.region, "US-OH");
 });
