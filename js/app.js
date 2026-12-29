@@ -6,10 +6,14 @@
 // Every response is independent of the user's list and checked-off species, so the
 // browser/CDN can cache them, and switching lists or undoing a check-off reuses them.
 import {
-  buildLocations, computeTargets, filterLocations, HttpError, roundPoint, runLimited, withRetry,
+  buildLocations, computeTargets, createPacer, filterLocations, HttpError, paced, roundPoint,
+  runLimited, withRetry,
 } from './core.js';
 
 const SPECIES_CONCURRENCY = 3;
+// One pacer for the whole session, so what it learns about eBird's rate limit carries
+// over to the next search. Starts at most ~6 requests/second.
+const pacer = createPacer({ minIntervalMs: 150 });
 const DEFAULT_CENTER = { lat: 39.95, lng: -82.99 }; // Columbus, OH
 const SEEN_KEY = 'ebird-map.seenSpecies';
 const LAST_SEARCH_KEY = 'ebird-map.lastSearch';
@@ -148,16 +152,17 @@ async function loadMissingSpecies() {
   );
   if (!todo.length) return;
   todo.forEach((c) => { state.loading.add(c); state.failed.delete(c); });
-  renderStatus();
+  scheduleRender(); // show the count of what's loading right away
 
   // Work out keys up front: an unpick or re-pick while loading mustn't misfile a result
   const keys = new Map(todo.map((c) => [c, resultKey(c)]));
   await runLimited(
     todo,
     SPECIES_CONCURRENCY,
+    // The pacer handles backoff for 429s, so retries needn't add their own delay
     (code) => withRetry(
-      () => apiGet('species', speciesQuery(code), { signal: search.signal }),
-      { signal: search.signal },
+      paced(pacer, () => apiGet('species', speciesQuery(code), { signal: search.signal })),
+      { signal: search.signal, retries: 4, baseDelayMs: 0 },
     ),
     {
       signal: search.signal,
@@ -384,12 +389,14 @@ function selectSpecies(code) {
 let renderTimer = null;
 let pendingFit = false;
 
-// Species arrive one at a time; coalesce re-renders, and don't rebuild markers out from
-// under an open popup.
+// Species arrive one at a time; render at most every 250 ms (a throttle, not a debounce:
+// a steady stream of arrivals must not keep postponing it), and don't rebuild markers
+// out from under an open popup.
 function scheduleRender({ fit = false } = {}) {
   pendingFit ||= fit;
-  clearTimeout(renderTimer);
+  if (renderTimer) return;
   renderTimer = setTimeout(() => {
+    renderTimer = null;
     if (map?.getContainer().querySelector('.maplibregl-popup')) {
       scheduleRender();
       return;
@@ -445,29 +452,46 @@ function renderSpeciesList(locations) {
   for (const [code, { name }] of state.picked) {
     if (!bySpecies.has(code)) bySpecies.set(code, { code, name, count: 0 });
   }
-  const sorted = [...bySpecies.values()].sort((a, b) =>
-    state.picked.has(b.code) - state.picked.has(a.code) || b.count - a.count || a.name.localeCompare(b.name));
+  const byCountThenName = (a, b) => b.count - a.count || a.name.localeCompare(b.name);
+  const all = [...bySpecies.values()];
+  const searched = all.filter((s) => state.picked.has(s.code)).sort(byCountThenName);
+  const targets = all.filter((s) => !state.picked.has(s.code)).sort(byCountThenName);
 
-  $('species-list').innerHTML = sorted.map((s) => {
-    const picked = state.picked.has(s.code);
-    const region = pickedRegion(s.code);
-    const where = region ? ` in ${regionName(region)}, last ${REGION_DAYS} days` : '';
-    let detail;
-    if (state.loading.has(s.code)) detail = 'Loading…';
-    else if (state.failed.has(s.code)) detail = "Couldn't load";
-    else if (s.count === 0) detail = `No reports${where || ` in the last ${state.days} days`}`;
-    else detail = `${s.count} location${s.count > 1 ? 's' : ''}${where}`;
-    return `
-      <div class="species-item species-row${picked ? ' picked' : ''}" data-species-code="${escapeHtml(s.code)}">
-        <div class="species-text">
-          <div class="name">${picked ? '📌 ' : ''}${escapeHtml(s.name)}</div>
-          <div class="count">${detail}</div>
-        </div>
-        ${picked
-          ? `<button class="unpick-btn" title="Remove from map" data-species-code="${escapeHtml(s.code)}">✕</button>`
-          : checkButton(s.code, s.name)}
-      </div>`;
-  }).join('');
+  // Targets still loading aren't rows yet, but they count
+  const loadingTargets = [...state.loading].filter((c) => !state.picked.has(c)).length;
+  const label = state.listType === 'life' ? 'Possible lifers' : 'Needed for year list';
+  const where = state.days === 7 ? 'last 7 days' : `last ${state.days} day${state.days > 1 ? 's' : ''}`;
+  const targetCount = targets.length + loadingTargets;
+  const loadingNote = loadingTargets ? `, ${loadingTargets} still loading` : '';
+
+  $('species-list').innerHTML =
+    (searched.length ? `<h3 class="list-heading">Searched (${searched.length})</h3>${searched.map(speciesRow).join('')}` : '') +
+    `<h3 class="list-heading">${label} (${targetCount})
+       <span class="list-heading-detail">within 50 km, ${where}${loadingNote}</span></h3>` +
+    (targets.length || loadingTargets
+      ? targets.map(speciesRow).join('')
+      : '<div class="list-empty">None right now. Try a longer window or another spot.</div>');
+}
+
+function speciesRow(s) {
+  const picked = state.picked.has(s.code);
+  const region = pickedRegion(s.code);
+  const where = region ? ` in ${regionName(region)}, last ${REGION_DAYS} days` : '';
+  let detail;
+  if (state.loading.has(s.code)) detail = 'Loading…';
+  else if (state.failed.has(s.code)) detail = "Couldn't load";
+  else if (s.count === 0) detail = `No reports${where || ` in the last ${state.days} days`}`;
+  else detail = `${s.count} location${s.count > 1 ? 's' : ''}${where}`;
+  return `
+    <div class="species-item species-row${picked ? ' picked' : ''}" data-species-code="${escapeHtml(s.code)}">
+      <div class="species-text">
+        <div class="name">${picked ? '📌 ' : ''}${escapeHtml(s.name)}</div>
+        <div class="count">${detail}</div>
+      </div>
+      ${picked
+        ? `<button class="unpick-btn" title="Remove from map" data-species-code="${escapeHtml(s.code)}">✕</button>`
+        : checkButton(s.code, s.name)}
+    </div>`;
 }
 
 // Progress while species load, and a retry for any that gave up
@@ -526,7 +550,8 @@ function renderPicker() {
   }
   const names = species.map((s) => s.comName).sort((a, b) => a.localeCompare(b));
   $('species-picker-options').innerHTML = names.map((n) => `<option value="${escapeHtml(n)}">`).join('');
-  input.placeholder = `Find any of ${names.length} species…`;
+  input.placeholder = 'Search any species…';
+  input.title = `${names.length} species reported ${state.pickerRegion ? `in ${regionName(state.pickerRegion)}, last ${REGION_DAYS} days` : 'within 50 km'}`;
 }
 
 function renderRegionOptions() {
@@ -552,7 +577,8 @@ async function setPickerRegion(region) {
   renderPicker();
   if (!region || state.regionSpecies.has(region)) return;
   try {
-    const { species } = await withRetry(() => apiGet('nearby', { region, back: REGION_DAYS }));
+    const { species } = await withRetry(
+      paced(pacer, () => apiGet('nearby', { region, back: REGION_DAYS })), { baseDelayMs: 0 });
     state.regionSpecies.set(region, species);
   } catch (error) {
     console.warn(`Could not load species for ${region}:`, error.message);

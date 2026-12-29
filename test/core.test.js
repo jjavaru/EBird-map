@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  buildLocations, computeTargets, distanceMiles, filterLocations, HttpError,
-  makeListMatcher, roundPoint, runLimited, withRetry,
+  buildLocations, computeTargets, createPacer, distanceMiles, filterLocations, HttpError,
+  makeListMatcher, paced, roundPoint, runLimited, withRetry,
 } from "../js/core.js";
 
 test("roundPoint rounds to ~1 km so searches share cache entries", () => {
@@ -127,4 +127,59 @@ test("filterLocations accepts a per-sighting days window", () => {
   ], speciesCount: 2 }];
   const result = filterLocations(locations, { now, days: (s) => (s.speciesCode === "state" ? 30 : 7) });
   assert.deepEqual(result[0].species.map((s) => s.speciesCode), ["state"]);
+});
+
+// A fake clock: wait() advances time instead of sleeping
+function fakeClock() {
+  const clock = { t: 0, now: () => clock.t, wait: async (ms) => { clock.t += ms; } };
+  return clock;
+}
+
+test("createPacer spaces request starts by the interval", async () => {
+  const clock = fakeClock();
+  const pacer = createPacer({ minIntervalMs: 100, now: clock.now, wait: clock.wait });
+  const starts = [];
+  for (let i = 0; i < 3; i++) {
+    await pacer.acquire();
+    starts.push(clock.t);
+  }
+  assert.deepEqual(starts, [0, 100, 200]);
+});
+
+test("createPacer backs off on 429, pauses everyone, then eases back", async () => {
+  const clock = fakeClock();
+  const pacer = createPacer({ minIntervalMs: 100, maxIntervalMs: 1000, easeFactor: 0.5, now: clock.now, wait: clock.wait });
+  await pacer.acquire(); // t=0
+  pacer.rateLimited();
+  assert.equal(pacer.intervalMs, 200);
+  await pacer.acquire();
+  assert.equal(clock.t, 200, "paused for the new interval");
+  pacer.rateLimited(3); // Retry-After: 3
+  await pacer.acquire();
+  assert.equal(clock.t, 3200);
+  pacer.rateLimited(); pacer.rateLimited(); pacer.rateLimited();
+  assert.equal(pacer.intervalMs, 1000, "capped");
+  pacer.success(); pacer.success();
+  assert.equal(pacer.intervalMs, 250);
+  for (let i = 0; i < 10; i++) pacer.success();
+  assert.equal(pacer.intervalMs, 100, "floored");
+});
+
+test("createPacer default recovers from the cap within ~30 successes", () => {
+  const pacer = createPacer({ minIntervalMs: 150 });
+  for (let i = 0; i < 10; i++) pacer.rateLimited();
+  let n = 0;
+  while (pacer.intervalMs > 150) { pacer.success(); n++; }
+  assert.ok(n <= 30, String(n));
+});
+
+test("paced reports 429s and successes to the pacer", async () => {
+  const clock = fakeClock();
+  const pacer = createPacer({ minIntervalMs: 100, now: clock.now, wait: clock.wait });
+  await assert.rejects(paced(pacer, async () => { throw new HttpError(429, "x"); })(), HttpError);
+  assert.equal(pacer.intervalMs, 200);
+  await assert.rejects(paced(pacer, async () => { throw new HttpError(400, "x"); })(), HttpError);
+  assert.equal(pacer.intervalMs, 200, "other errors don't change pace");
+  assert.equal(await paced(pacer, async () => "ok")(), "ok");
+  assert.equal(pacer.intervalMs, 180);
 });

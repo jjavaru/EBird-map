@@ -143,3 +143,58 @@ export async function runLimited(items, limit, worker, { onSettled = () => {}, s
   }
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
 }
+
+/**
+ * Shared pacing for requests to a rate-limited API. Every request awaits acquire()
+ * before starting, so starts are at least `interval` ms apart across all lanes. A 429
+ * doubles the interval and pauses everyone (for Retry-After if given); each success
+ * eases it back down by `easeFactor`, so recovering from the cap takes ~30 successes
+ * rather than hundreds.
+ */
+export function createPacer({
+  minIntervalMs = 100,
+  maxIntervalMs = 2000,
+  easeFactor = 0.9,
+  now = () => Date.now(),
+  wait = sleep,
+} = {}) {
+  let interval = minIntervalMs;
+  let nextAt = 0;
+  return {
+    get intervalMs() { return interval; },
+    async acquire() {
+      // Loop: a 429 elsewhere may push nextAt later while we wait
+      for (;;) {
+        const t = now();
+        if (t >= nextAt) {
+          nextAt = t + interval;
+          return;
+        }
+        await wait(nextAt - t);
+      }
+    },
+    success() {
+      interval = Math.max(minIntervalMs, Math.round(interval * easeFactor));
+    },
+    rateLimited(retryAfterSeconds = null) {
+      interval = Math.min(maxIntervalMs, interval * 2);
+      const pause = retryAfterSeconds != null ? retryAfterSeconds * 1000 : interval;
+      nextAt = Math.max(nextAt, now() + pause);
+    },
+  };
+}
+
+/** Wrap fn so it waits its turn with the pacer and reports how it went. */
+export function paced(pacer, fn) {
+  return async () => {
+    await pacer.acquire();
+    try {
+      const result = await fn();
+      pacer.success();
+      return result;
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 429) pacer.rateLimited(error.retryAfterSeconds);
+      throw error;
+    }
+  };
+}
