@@ -27,9 +27,14 @@ vercel.json                    # Routes: only the app files above and /api are p
 ## How a search works
 
 1. `/api/nearby` and `/api/list` in parallel.
-2. Targets = nearby species not on the list (matched in the browser).
+2. Targets = nearby species not on the list, reported within the days slider's window
+   (matched in the browser).
 3. `/api/species` for each target not checked off, 3 at a time, retrying 429s with
    backoff (honouring `Retry-After`). The map fills in as each one arrives.
+
+Every request looks back 30 days (eBird's limit) and the slider (1-30, default 7)
+filters in the browser. Widening it fetches only the targets it newly brings in, so the
+default window costs no more eBird requests than before.
 
 No response depends on the user's list or checked-off species, so the browser and
 Vercel's CDN cache them (`max-age=600, s-maxage=900`; lat/lng are rounded to 0.01°
@@ -39,12 +44,12 @@ fetches species that aren't loaded yet.
 The species search shows any species, including ones already on your list. Its
 dropdown chooses where: **Within 50 km** (the nearby list above) or **All of <state>**,
 which offers every species reported in that state in the last 30 days and maps the
-chosen one state-wide. State-wide picks keep their 30-day window whatever the days
-slider says. The chosen state is remembered. While any species is searched for, the
+chosen one state-wide. If the slider's window leaves out every report of a searched
+species, its row says when it was last reported. The chosen state is remembered. While any species is searched for, the
 map shows only those; "Show them" (or removing the last one) brings the targets back.
 
 **Experiment:** `/?notable=US-OH` maps eBird's rare bird alert for a state over the
-last 7 days with no filtering: every distinct report (several checklists reporting
+days slider's window with no other filtering: every distinct report (several checklists reporting
 one bird each count), hybrids, unconfirmed reports and species you've seen. Badges
 count reports, not species. Works with `?demo&notable=US-OH` too.
 

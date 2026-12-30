@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   buildLocations, computeTargets, createPacer, distanceMiles, filterLocations, HttpError,
-  makeListMatcher, paced, roundPoint, runLimited, withRetry,
+  isWithinDays, makeListMatcher, paced, roundPoint, runLimited, withRetry,
 } from "../js/core.js";
 
 test("roundPoint rounds to ~1 km so searches share cache entries", () => {
@@ -119,14 +119,12 @@ test("runLimited stops starting work and drops results once aborted", async () =
   assert.deepEqual(settled, [1]);
 });
 
-test("filterLocations accepts a per-sighting days window", () => {
+test("isWithinDays covers the slider's range, across a month boundary", () => {
   const now = new Date("2026-12-27T12:00:00");
-  const locations = [{ locId: "L1", species: [
-    { speciesCode: "near", date: "2026-12-10 08:00" },
-    { speciesCode: "state", date: "2026-12-10 08:00" },
-  ], speciesCount: 2 }];
-  const result = filterLocations(locations, { now, days: (s) => (s.speciesCode === "state" ? 30 : 7) });
-  assert.deepEqual(result[0].species.map((s) => s.speciesCode), ["state"]);
+  assert.equal(isWithinDays("2026-12-20 12:00", 7, now), true);
+  assert.equal(isWithinDays("2026-12-20 11:59", 7, now), false);
+  assert.equal(isWithinDays("2026-11-28 08:00", 30, now), true);
+  assert.equal(isWithinDays("2026-11-26 08:00", 30, now), false);
 });
 
 // A fake clock: wait() advances time instead of sleeping

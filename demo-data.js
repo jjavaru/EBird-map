@@ -30,6 +30,7 @@ const SPECIES = {
   laplon:  ['Lapland Longspur', 'Calcarius lapponicus'],
   nswowl:  ['Northern Saw-whet Owl', 'Aegolius acadicus'],
   loeowl:  ['Long-eared Owl', 'Asio otus'],
+  snoowl1: ['Snowy Owl', 'Bubo scandiacus'],
   grekis:  ['Great Kiskadee', 'Pitangus sulphuratus'],
   // On the life list; black-capped/red-headed are year-list targets only
   bkcchi:  ['Black-capped Chickadee', 'Poecile atricapillus'],
@@ -56,6 +57,8 @@ const HOTSPOTS = [
   ['Demo Lakefront Park',   0.30,  0.25, ['snobun', 'laplon', 'grekis'], [4, 4, 1]],
   ['Demo Warbler Woods',   -0.12,  0.20, ['kirwar', 'conwar', 'norcar'], [6, 1, 2]],
   ["Demo Farmer's Field",  -0.28,  0.05, ['whimbr'], [5]],
+  // Only older reports: needs the days slider past 7
+  ['Demo Quarry Pond',     -0.15, -0.28, ['snoowl1', 'sabgul', 'blujay'], [15, 11, 25]],
   ['Demo Private Yard',     0.02, -0.04, ['loeowl', 'blujay'], [2, 0]],
 ];
 
@@ -103,8 +106,14 @@ const OHIO_KISKADEE = {
   lat: 39.65, lng: -82.86, date: daysAgo(12), count: 1, subId: 'S199999999',
 };
 
-/** Sightings for a request: around lat/lng, or spread across a state. */
+/** Sightings for a request, from the last `back` days (default 7, like the real API). */
 function sightingsFor(params) {
+  const oldest = daysAgo(Number(params.get('back') ?? 7));
+  return allSightings(params).filter((s) => s.date >= oldest);
+}
+
+/** Around lat/lng, or spread across a state. */
+function allSightings(params) {
   const region = params.get('region');
   if (!region) return sightingsAround(Number(params.get('lat')), Number(params.get('lng')));
   const [lat, lng] = REGION_CENTERS[region] ?? [0, 0];
@@ -138,7 +147,7 @@ export async function demoFetch(url) {
         ...s, subId: `${s.subId}${k}`, comName: SPECIES[s.speciesCode][0], sciName: SPECIES[s.speciesCode][1],
         reviewed: k === 0, valid: k === 0,
       })));
-    return json(200, { region: searchParams.get('region'), back: 7, reports });
+    return json(200, { region: searchParams.get('region'), back: Number(searchParams.get('back') ?? 7), reports });
   }
 
   if (pathname === '/api/nearby') {
