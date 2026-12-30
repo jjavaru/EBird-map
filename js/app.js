@@ -1,13 +1,15 @@
 // eBird Needs Map: UI. Data flow per search:
 //   1. GET /api/nearby  -> every species reported within 50 km (one eBird call)
 //   2. GET /api/list    -> names on the life/year list (static, cached)
-//   3. targets = nearby species not on the list
+//   3. targets = nearby species not on the list, seen within the days slider's window
 //   4. GET /api/species for each target, a few at a time, rendering as they arrive
 // Every response is independent of the user's list and checked-off species, so the
 // browser/CDN can cache them, and switching lists or undoing a check-off reuses them.
+// Requests go back FETCH_DAYS and the slider filters here; widening it only loads the
+// targets it newly brings in.
 import {
-  buildLocations, computeTargets, createPacer, filterLocations, HttpError, paced, roundPoint,
-  runLimited, withRetry,
+  buildLocations, computeTargets, createPacer, filterLocations, HttpError, isWithinDays, paced,
+  parseEbirdDate, roundPoint, runLimited, withRetry,
 } from './core.js';
 
 const SPECIES_CONCURRENCY = 3;
@@ -19,7 +21,7 @@ const SEEN_KEY = 'ebird-map.seenSpecies';
 const LAST_SEARCH_KEY = 'ebird-map.lastSearch';
 const SNAPSHOT_KEY = 'ebird-map.lastResults.v3';
 const PICKER_REGION_KEY = 'ebird-map.pickerRegion';
-const REGION_DAYS = 30; // state-wide searches look back this far (eBird's max)
+const FETCH_DAYS = 30; // every request looks back this far (eBird's max); the slider filters
 
 // Demo mode: fake data from demo-data.js, no API calls. Use ?demo in the URL
 // (or open index.html straight from disk).
@@ -46,7 +48,7 @@ const state = {
                             // (shown even if on the list); region null = within 50 km
   pickerRegion: storageGet(PICKER_REGION_KEY) || '', // '' = within 50 km, else e.g. 'US-OH'
   regions: [],              // [{ code, name }] for the state dropdown
-  regionSpecies: new Map(), // region -> species reported there in the last REGION_DAYS
+  regionSpecies: new Map(), // region -> species reported there in the last FETCH_DAYS
   selected: null,           // species code highlighted on the map
   days: 7,
   offline: null,            // notice text when showing a saved snapshot
@@ -116,7 +118,8 @@ async function getList(listType) {
 // ---------------------------------------------------------------------------
 function currentTargets() {
   const list = state.lists[state.listType];
-  return list ? computeTargets(state.nearby, list) : [];
+  if (!list) return [];
+  return computeTargets(state.nearby, list).filter((s) => isWithinDays(s.lastSeen, state.days));
 }
 
 /** Species codes that belong on the map right now. */
@@ -124,6 +127,11 @@ function visibleCodes() {
   const codes = new Set(currentTargets().map((s) => s.speciesCode).filter((c) => !isSeen(c)));
   state.picked.forEach((_, c) => codes.add(c));
   return codes;
+}
+
+/** Species codes worth fetching now: hidden targets wait until they're shown again. */
+function neededCodes() {
+  return targetsHidden() ? new Set(state.picked.keys()) : visibleCodes();
 }
 
 // A species picked state-wide is fetched (and cached) separately from the same species
@@ -140,18 +148,18 @@ function resultKey(code) {
 function speciesQuery(code) {
   const region = pickedRegion(code);
   return region
-    ? { code, region, back: REGION_DAYS }
-    : { code, lat: state.home.lat, lng: state.home.lng };
+    ? { code, region, back: FETCH_DAYS }
+    : { code, lat: state.home.lat, lng: state.home.lng, back: FETCH_DAYS };
 }
 
 function regionName(code) {
   return state.regions.find((r) => r.code === code)?.name ?? code;
 }
 
-/** Fetch any visible species we don't have yet, a few at a time. */
+/** Fetch any needed species we don't have yet, a few at a time. */
 async function loadMissingSpecies() {
   const search = state.search;
-  const todo = [...visibleCodes()].filter(
+  const todo = [...neededCodes()].filter(
     (c) => !state.results.has(resultKey(c)) && !state.loading.has(c),
   );
   if (!todo.length) return;
@@ -201,7 +209,7 @@ async function searchAt(lat, lng, loadingText = 'Loading bird data...') {
   $('map').classList.add('loading');
   try {
     const [nearby] = await Promise.all([
-      apiGet('nearby', home, { signal: search.signal }),
+      apiGet('nearby', { ...home, back: FETCH_DAYS }, { signal: search.signal }),
       getList(state.listType),
     ]);
     if (search.signal.aborted) return;
@@ -239,7 +247,7 @@ async function showNotable(region, start) {
   loading.style.display = 'block';
   loading.textContent = `Loading notable birds in ${regionName(region)}...`;
   try {
-    const { reports } = await withRetry(paced(pacer, () => apiGet('notable', { region, back: 7 })), { baseDelayMs: 0 });
+    const { reports } = await withRetry(paced(pacer, () => apiGet('notable', { region, back: FETCH_DAYS })), { baseDelayMs: 0 });
     const bySpecies = new Map();
     for (const r of reports) {
       const e = bySpecies.get(r.speciesCode) ?? { speciesCode: r.speciesCode, comName: r.comName, sightings: [] };
@@ -446,13 +454,11 @@ function currentLocations(codes = visibleCodes()) {
     return filterLocations(buildLocations(state.home, state.notable.results), { days: state.days });
   }
   const results = [...codes].map((c) => state.results.get(resultKey(c))).filter(Boolean);
-  // State-wide picks use their own 30-day window; everything else follows the slider
-  const days = (s) => (pickedRegion(s.speciesCode) ? REGION_DAYS : state.days);
-  return filterLocations(buildLocations(state.home, results), { days });
+  return filterLocations(buildLocations(state.home, results), { days: state.days });
 }
 
 // While any species is searched for, the map shows only those; the targets are still
-// counted (and kept loaded) so clearing the search brings them straight back.
+// counted, and clearing the search brings them back (loading any not fetched yet).
 function targetsHidden() {
   return state.picked.size > 0;
 }
@@ -521,12 +527,13 @@ function renderSpeciesList(locations) {
   const searched = all.filter((s) => state.picked.has(s.code)).sort(byCountThenName);
   const targets = all.filter((s) => !state.picked.has(s.code)).sort(byCountThenName);
 
-  // Targets still loading aren't rows yet, but they count
-  const loadingTargets = [...state.loading].filter((c) => !state.picked.has(c)).length;
+  // Targets not loaded yet aren't rows, but they count
+  const loadingTargets = state.offline ? 0 : [...visibleCodes()]
+    .filter((c) => !state.picked.has(c) && !state.results.has(c) && !state.failed.has(c)).length;
   const label = state.listType === 'life' ? 'Possible lifers' : 'Needed for year list';
-  const where = state.days === 7 ? 'last 7 days' : `last ${state.days} day${state.days > 1 ? 's' : ''}`;
+  const where = `last ${state.days} day${state.days > 1 ? 's' : ''}`;
   const targetCount = targets.length + loadingTargets;
-  const loadingNote = loadingTargets ? `, ${loadingTargets} still loading` : '';
+  const loadingNote = loadingTargets && !targetsHidden() ? `, ${loadingTargets} still loading` : '';
 
   let targetRows;
   if (targetsHidden()) {
@@ -545,14 +552,23 @@ function renderSpeciesList(locations) {
     targetRows;
 }
 
+// Nothing in the slider's window: say when it was last reported, so widening is a real option
+function noReportsText(code, where) {
+  const latest = (state.results.get(resultKey(code))?.sightings ?? [])
+    .reduce((max, s) => (s.date > max ? s.date : max), ''); // "YYYY-MM-DD HH:mm" sorts as text
+  if (!latest) return `No reports${where}, last ${FETCH_DAYS} days`;
+  const date = parseEbirdDate(latest).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  return `None${where} in this window; last reported ${date}`;
+}
+
 function speciesRow(s) {
   const picked = state.picked.has(s.code);
   const region = pickedRegion(s.code);
-  const where = region ? ` in ${regionName(region)}, last ${REGION_DAYS} days` : '';
+  const where = region ? ` in ${regionName(region)}` : '';
   let detail;
   if (state.loading.has(s.code)) detail = 'Loading…';
   else if (state.failed.has(s.code)) detail = "Couldn't load";
-  else if (s.count === 0) detail = `No reports${where || ` in the last ${state.days} days`}`;
+  else if (s.count === 0) detail = noReportsText(s.code, where);
   else detail = `${s.count} ${s.unit ?? 'location'}${s.count > 1 ? 's' : ''}${where}`;
   return `
     <div class="species-item species-row${picked ? ' picked' : ''}" data-species-code="${escapeHtml(s.code)}">
@@ -570,19 +586,22 @@ function speciesRow(s) {
 function renderStatus() {
   const box = $('data-warning');
   box.innerHTML = '';
-  const total = visibleCodes().size;
+  const needed = neededCodes(); // narrowing the slider can leave others still loading
+  const total = needed.size;
+  const loading = [...needed].filter((c) => state.loading.has(c)).length;
+  const failed = [...needed].filter((c) => state.failed.has(c)).length;
   let text = null;
   let retry = false;
   if (state.offline) {
     text = `⚠️ ${state.offline}`;
-  } else if (state.loading.size) {
-    text = `Loading species ${total - state.loading.size} of ${total}…`;
-  } else if (state.failed.size) {
-    text = `⚠️ ${state.failed.size} species couldn't be loaded from eBird (likely the rate limit).`;
+  } else if (loading) {
+    text = `Loading species ${total - loading} of ${total}…`;
+  } else if (failed) {
+    text = `⚠️ ${failed} species couldn't be loaded from eBird (likely the rate limit).`;
     retry = true;
   }
   box.style.display = text ? 'block' : 'none';
-  box.classList.toggle('progress', !!state.loading.size && !state.offline);
+  box.classList.toggle('progress', loading > 0 && !state.offline);
   if (!text) return;
   const div = document.createElement('div');
   div.textContent = text;
@@ -623,7 +642,7 @@ function renderPicker() {
   const names = species.map((s) => s.comName).sort((a, b) => a.localeCompare(b));
   $('species-picker-options').innerHTML = names.map((n) => `<option value="${escapeHtml(n)}">`).join('');
   input.placeholder = 'Search any species…';
-  input.title = `${names.length} species reported ${state.pickerRegion ? `in ${regionName(state.pickerRegion)}, last ${REGION_DAYS} days` : 'within 50 km'}`;
+  input.title = `${names.length} species reported ${state.pickerRegion ? `in ${regionName(state.pickerRegion)}, last ${FETCH_DAYS} days` : `within 50 km, last ${FETCH_DAYS} days`}`;
 }
 
 function renderRegionOptions() {
@@ -650,7 +669,7 @@ async function setPickerRegion(region) {
   if (!region || state.regionSpecies.has(region)) return;
   try {
     const { species } = await withRetry(
-      paced(pacer, () => apiGet('nearby', { region, back: REGION_DAYS })), { baseDelayMs: 0 });
+      paced(pacer, () => apiGet('nearby', { region, back: FETCH_DAYS })), { baseDelayMs: 0 });
     state.regionSpecies.set(region, species);
   } catch (error) {
     console.warn(`Could not load species for ${region}:`, error.message);
@@ -822,6 +841,7 @@ function wireUi() {
       state.picked.delete(unpick.dataset.speciesCode);
       if (state.selected === unpick.dataset.speciesCode) state.selected = null;
       render({ fit: state.picked.size === 0 });
+      if (!state.offline) loadMissingSpecies(); // targets skipped while hidden
       return;
     }
     if (e.target.id === 'clear-picks') {
@@ -829,6 +849,7 @@ function wireUi() {
       state.picked.clear();
       state.selected = null;
       render({ fit: true });
+      if (!state.offline) loadMissingSpecies(); // targets skipped while hidden
       return;
     }
     if (e.target.id === 'clear-seen' && confirm('Clear all checked-off species?')) {
@@ -857,6 +878,11 @@ function wireUi() {
     state.days = parseInt(e.target.value, 10);
     $('days-filter-value').textContent = state.days;
     render({ fit: true });
+  });
+
+  // On release rather than while dragging, so passing through 30 days doesn't fetch it all
+  $('days-slider').addEventListener('change', () => {
+    if (state.home && !state.notable && !state.offline) loadMissingSpecies();
   });
 
   $('species-picker-form').addEventListener('submit', (e) => {

@@ -1,4 +1,4 @@
-// GET /api/nearby?lat=&lng=[&dist=]   every species reported within 50 km (last 7 days)
+// GET /api/nearby?lat=&lng=[&dist=]   every species reported within 50 km (last 7 days, or &back=)
 // GET /api/nearby?region=US-OH&back=30 every species reported in a region
 // One eBird request either way. Not filtered by life/year list, so the same response
 // serves both lists, every user, and the species picker. The client picks targets.
