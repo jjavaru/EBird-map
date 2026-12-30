@@ -17,6 +17,7 @@ const SPECIES_CONCURRENCY = 3;
 // over to the next search. Starts at most ~6 requests/second.
 const pacer = createPacer({ minIntervalMs: 150 });
 const DEFAULT_CENTER = { lat: 39.95, lng: -82.99 }; // Columbus, OH
+const DEFAULT_REGION = { code: 'US-OH', name: 'Ohio' }; // rarity link when no state is chosen
 const SEEN_KEY = 'ebird-map.seenSpecies';
 const LAST_SEARCH_KEY = 'ebird-map.lastSearch';
 const SNAPSHOT_KEY = 'ebird-map.lastResults.v3';
@@ -653,6 +654,23 @@ function renderRegionOptions() {
   if (select.value !== state.pickerRegion) select.value = state.pickerRegion = ''; // stale saved code
 }
 
+// Link to the rarity view for the state chosen in the dropdown; in that view, a link back.
+// Plain page loads, because the view is chosen by the URL.
+function renderRarityLink() {
+  const link = $('rarity-link');
+  const params = new URLSearchParams(window.location.search);
+  if (NOTABLE_REGION) {
+    params.delete('notable');
+    link.textContent = '← Back to nearby species';
+  } else {
+    const region = state.pickerRegion || DEFAULT_REGION.code;
+    params.set('notable', region);
+    link.textContent = `Rarities in ${region === DEFAULT_REGION.code ? DEFAULT_REGION.name : regionName(region)}`;
+  }
+  const query = params.toString().replace(/=(?=&|$)/g, ''); // keep ?demo, not ?demo=
+  link.href = `${window.location.pathname}${query && `?${query}`}`;
+}
+
 async function loadRegions() {
   try {
     state.regions = (await apiGet('regions', { country: 'US' })).regions;
@@ -666,6 +684,7 @@ async function setPickerRegion(region) {
   state.pickerRegion = region;
   storageSet(PICKER_REGION_KEY, region);
   renderPicker();
+  renderRarityLink();
   if (!region || state.regionSpecies.has(region)) return;
   try {
     const { species } = await withRetry(
@@ -929,6 +948,7 @@ async function main() {
 
   wireUi();
   renderSeenList();
+  renderRarityLink();
   $('loading').textContent = 'Finding your location...';
   const start = await startingLocation();
   createMap(start);
@@ -939,7 +959,6 @@ async function main() {
     return;
   }
   searchAt(start.lat, start.lng);
-  renderRegionOptions();
   loadRegions().then(() => setPickerRegion(state.pickerRegion));
 
   // Installable app / offline support (not available when opened from disk)

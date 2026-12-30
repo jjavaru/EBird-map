@@ -669,6 +669,15 @@
       font-weight: 600;
       cursor: pointer;
     }
+    #rarity-link {
+      display: block;
+      padding: 10px 20px;
+      background: #34495e;
+      border-bottom: 1px solid #2c3e50;
+      color: white;
+      font-size: 14px;
+      flex-shrink: 0;
+    }
     .species-item.picked {
       border-left: 4px solid #2ecc71;
     }
@@ -764,11 +773,14 @@
 
     <!-- Show any species reported nearby or state-wide, even one already on your list -->
     <form id="species-picker-form" autocomplete="off">
-      <select id="species-region" aria-label="Where to search"></select>
+      <select id="species-region" aria-label="Where to search"><option value="">Within 50 km</option></select>
       <input id="species-picker" list="species-picker-options" placeholder="Find a species nearby…" aria-label="Find a species">
       <datalist id="species-picker-options"></datalist>
       <button type="submit">Show</button>
     </form>
+
+    <!-- To the state-wide rarity view, and back from it (set by renderRarityLink) -->
+    <a id="rarity-link" href="?notable=US-OH">Rarities in Ohio</a>
     
     <div id="species-list"></div>
 
