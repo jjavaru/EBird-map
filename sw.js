@@ -3,13 +3,15 @@
 // - MapLibre library: cache first (the URL is version-pinned).
 // - Map style/tiles/fonts: cache first, refreshed in the background; capped in size.
 // - /api is never cached here; the page keeps its own copy of the last results.
-const VERSION = 'v1';
+const VERSION = 'v2';
 const APP_CACHE = `app-${VERSION}`;
 const TILE_CACHE = 'tiles'; // survives version bumps; tiles don't depend on app code
 const MAX_TILES = 2000;
 
 const APP_FILES = [
   '/',
+  '/js/app.js',
+  '/js/core.js',
   '/demo-data.js',
   '/manifest.webmanifest',
   '/icons/icon-192.png',

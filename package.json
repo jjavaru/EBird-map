@@ -1,16 +1,26 @@
 {
   "name": "ebird-map",
   "version": "1.0.0",
+  "private": true,
   "type": "module",
   "description": "eBird life list mapper",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
-    "demo": "node demo-server.mjs",
+    "dev": "node dev-server.mjs",
+    "demo": "node dev-server.mjs",
     "build": "echo 'No build needed for serverless functions'",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "test": "node --test",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-exclude='test/**'",
+    "check": "npm run lint && npm test",
     "download-lists": "npm --prefix ../life-list-download run download --"
   },
-  "dependencies": {},
   "devDependencies": {
-    "tsx": "^4.7.0",
-    "@types/node": "^20.11.0"
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.1"
   }
 }
