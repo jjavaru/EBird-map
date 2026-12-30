@@ -47,6 +47,8 @@ map shows only those; "Show them" (or removing the last one) brings the targets 
 last 7 days with no filtering: every distinct report (several checklists reporting
 one bird each count), hybrids, unconfirmed reports and species you've seen. Badges
 count reports, not species. Works with `?demo&notable=US-OH` too.
+The sidebar's "Rarities in <state>" link opens it for the state chosen in the search
+dropdown (Ohio if none is).
 
 ## Deploying to Vercel
 
