@@ -23,6 +23,25 @@ export function computeTargets(nearbySpecies, list) {
     .sort((a, b) => b.locCount - a.locCount || a.comName.localeCompare(b.comName));
 }
 
+// eBird recent observations include hybrids, spuhs ("duck sp."), slashes, and domestics,
+// which can never be a life-list need
+export function isSpecies(obs) {
+  return !/ sp\.|\/|\(hybrid\)| x |Domestic/.test(obs.comName);
+}
+
+/**
+ * Rarities that would be new for a list. Drops non-species and anything on the list. A
+ * subspecies group ("Iceland Gull (Thayer's)", "Larus glaucoides thayeri") counts as its
+ * species, since that's what lists hold.
+ */
+export function neededRarities(rarities, list) {
+  const onList = makeListMatcher(list);
+  return rarities.filter((r) => isSpecies(r) && !onList(r) && !onList({
+    sciName: r.sciName?.split(" ").slice(0, 2).join(" "),
+    comName: r.comName.replace(/ \(.*\)$/, ""),
+  }));
+}
+
 export function distanceMiles(lat1, lon1, lat2, lon2) {
   const R = 3959;
   const toRad = (x) => (x * Math.PI) / 180;
@@ -30,6 +49,23 @@ export function distanceMiles(lat1, lon1, lat2, lon2) {
   const dLon = toRad(lon2 - lon1);
   const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
   return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+/** Distinct species in a hotspot's rows; in the rarity view one species can have many. */
+const countSpecies = (rows) => new Set(rows.map((s) => s.speciesCode)).size;
+
+/** A hotspot's rows grouped by species: most-reported species first, newest report first. */
+export function groupReports(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    if (!groups.has(row.speciesCode)) {
+      groups.set(row.speciesCode, { speciesCode: row.speciesCode, commonName: row.commonName, reports: [] });
+    }
+    groups.get(row.speciesCode).reports.push(row);
+  }
+  for (const g of groups.values()) g.reports.sort((a, b) => b.date.localeCompare(a.date));
+  return [...groups.values()]
+    .sort((a, b) => b.reports.length - a.reports.length || a.commonName.localeCompare(b.commonName));
 }
 
 /**
@@ -63,7 +99,7 @@ export function buildLocations(home, speciesResults) {
     }
   }
   return [...byLocId.values()]
-    .map((loc) => ({ ...loc, speciesCount: loc.species.length }))
+    .map((loc) => ({ ...loc, speciesCount: countSpecies(loc.species) }))
     .sort((a, b) => b.speciesCount - a.speciesCount || a.distance - b.distance);
 }
 
@@ -84,7 +120,7 @@ export function filterLocations(locations, { days, keep = () => true, now = new 
   return locations
     .map((loc) => {
       const species = loc.species.filter((s) => isWithinDays(s.date, days, now) && keep(s));
-      return species.length ? { ...loc, species, speciesCount: species.length } : null;
+      return species.length ? { ...loc, species, speciesCount: countSpecies(species) } : null;
     })
     .filter(Boolean);
 }
