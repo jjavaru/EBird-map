@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   buildLocations, computeTargets, createPacer, distanceMiles, filterLocations, HttpError,
-  isWithinDays, makeListMatcher, paced, roundPoint, runLimited, withRetry,
+  isWithinDays, makeListMatcher, neededRarities, paced, roundPoint, runLimited, withRetry,
 } from "../js/core.js";
 
 test("roundPoint rounds to ~1 km so searches share cache entries", () => {
@@ -25,6 +25,20 @@ test("computeTargets drops listed species and sorts by spread then name", () => 
   ];
   const targets = computeTargets(nearby, { sciNames: ["D d"], comNames: [] });
   assert.deepEqual(targets.map((s) => s.speciesCode), ["b", "a", "c"]);
+});
+
+test("neededRarities keeps only countable species missing from the list", () => {
+  const list = { sciNames: ["Pitangus sulphuratus", "Larus glaucoides"], comNames: ["Great Kiskadee", "Iceland Gull"] };
+  const rarities = [
+    { comName: "Great Kiskadee", sciName: "Pitangus sulphuratus" },
+    { comName: "Iceland Gull (Thayer's)", sciName: "Larus glaucoides thayeri" },
+    { comName: "Brant (Black)", sciName: "Branta bernicla nigricans" },
+    { comName: "Sabine's Gull", sciName: "Xema sabini" },
+    { comName: "Mallard x American Black Duck (hybrid)", sciName: "Anas platyrhynchos x rubripes" },
+    { comName: "jaeger sp.", sciName: "Stercorarius sp. (jaeger sp.)" },
+    { comName: "Eastern/Western Meadowlark", sciName: "Sturnella magna/neglecta" },
+  ];
+  assert.deepEqual(neededRarities(rarities, list).map((r) => r.comName), ["Brant (Black)", "Sabine's Gull"]);
 });
 
 test("distanceMiles is roughly right", () => {

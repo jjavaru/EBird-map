@@ -23,6 +23,25 @@ export function computeTargets(nearbySpecies, list) {
     .sort((a, b) => b.locCount - a.locCount || a.comName.localeCompare(b.comName));
 }
 
+// eBird recent observations include hybrids, spuhs ("duck sp."), slashes, and domestics,
+// which can never be a life-list need
+export function isSpecies(obs) {
+  return !/ sp\.|\/|\(hybrid\)| x |Domestic/.test(obs.comName);
+}
+
+/**
+ * Rarities that would be new for a list. Drops non-species and anything on the list. A
+ * subspecies group ("Iceland Gull (Thayer's)", "Larus glaucoides thayeri") counts as its
+ * species, since that's what lists hold.
+ */
+export function neededRarities(rarities, list) {
+  const onList = makeListMatcher(list);
+  return rarities.filter((r) => isSpecies(r) && !onList(r) && !onList({
+    sciName: r.sciName?.split(" ").slice(0, 2).join(" "),
+    comName: r.comName.replace(/ \(.*\)$/, ""),
+  }));
+}
+
 export function distanceMiles(lat1, lon1, lat2, lon2) {
   const R = 3959;
   const toRad = (x) => (x * Math.PI) / 180;

@@ -8,8 +8,8 @@
 // Requests go back FETCH_DAYS and the slider filters here; widening it only loads the
 // targets it newly brings in.
 import {
-  buildLocations, computeTargets, createPacer, filterLocations, HttpError, isWithinDays, paced,
-  parseEbirdDate, roundPoint, runLimited, withRetry,
+  buildLocations, computeTargets, createPacer, filterLocations, HttpError, isWithinDays,
+  neededRarities, paced, parseEbirdDate, roundPoint, runLimited, withRetry,
 } from './core.js';
 
 const SPECIES_CONCURRENCY = 3;
@@ -22,6 +22,7 @@ const SEEN_KEY = 'ebird-map.seenSpecies';
 const LAST_SEARCH_KEY = 'ebird-map.lastSearch';
 const SNAPSHOT_KEY = 'ebird-map.lastResults.v3';
 const PICKER_REGION_KEY = 'ebird-map.pickerRegion';
+const NOTABLE_FILTER_KEY = 'ebird-map.notableFilter';
 const FETCH_DAYS = 30; // every request looks back this far (eBird's max); the slider filters
 
 // Demo mode: fake data from demo-data.js, no API calls. Use ?demo in the URL
@@ -29,7 +30,8 @@ const FETCH_DAYS = 30; // every request looks back this far (eBird's max); the s
 const DEMO_MODE = new URLSearchParams(window.location.search).has('demo')
   || window.location.protocol === 'file:';
 
-// Experiment: ?notable=US-OH maps eBird's rare bird alert for a region, unfiltered
+// Experiment: ?notable=US-OH maps eBird's rare bird alert for a region: all of it, or only
+// species missing from the life/year list
 const NOTABLE_REGION = new URLSearchParams(window.location.search).get('notable')?.toUpperCase() || null;
 
 const $ = (id) => document.getElementById(id);
@@ -38,7 +40,7 @@ const $ = (id) => document.getElementById(id);
 // State
 // ---------------------------------------------------------------------------
 const state = {
-  listType: 'life',
+  listType: 'life',         // 'life' or 'year'; also 'all' (no filter) in ?notable mode
   home: null,               // rounded search center
   nearby: [],               // /api/nearby species for home
   lists: {},                // listType -> { sciNames, comNames }
@@ -239,11 +241,20 @@ async function searchAt(lat, lng, loadingText = 'Loading bird data...') {
   }
 }
 
-// ?notable=US-OH: eBird's rare bird alert for a region, mapped with no filtering at all
-// (duplicate reports, hybrids, unconfirmed and seen species all stay in).
+// ?notable=US-OH: eBird's rare bird alert for a region. "All" maps it with no filtering
+// (duplicate reports, hybrids, unconfirmed and seen species all stay in); "Lifers" and
+// "Year birds" keep only species still needed for that list.
 async function showNotable(region, start) {
-  for (const id of ['list-type-container', 'species-picker-form', 'near-me-btn']) $(id).style.display = 'none';
+  for (const id of ['species-picker-form', 'near-me-btn']) $(id).style.display = 'none';
   document.querySelector('#sidebar-header-text h2').textContent = `Notable: ${regionName(region)}`;
+  $('list-type-label').textContent = 'Show';
+  const labels = { all: 'All', life: 'Lifers', year: 'Year birds' };
+  document.querySelectorAll('.toggle-option').forEach((opt) => {
+    opt.style.display = '';
+    opt.textContent = labels[opt.dataset.listType];
+  });
+  const saved = storageGet(NOTABLE_FILTER_KEY);
+  setListType('all');
   const loading = $('loading');
   loading.style.display = 'block';
   loading.textContent = `Loading notable birds in ${regionName(region)}...`;
@@ -251,7 +262,7 @@ async function showNotable(region, start) {
     const { reports } = await withRetry(paced(pacer, () => apiGet('notable', { region, back: FETCH_DAYS })), { baseDelayMs: 0 });
     const bySpecies = new Map();
     for (const r of reports) {
-      const e = bySpecies.get(r.speciesCode) ?? { speciesCode: r.speciesCode, comName: r.comName, sightings: [] };
+      const e = bySpecies.get(r.speciesCode) ?? { speciesCode: r.speciesCode, comName: r.comName, sciName: r.sciName, sightings: [] };
       e.sightings.push(r);
       bySpecies.set(r.speciesCode, e);
     }
@@ -261,6 +272,7 @@ async function showNotable(region, start) {
     loading.style.display = 'none';
     moveHome();
     render({ fit: true });
+    if (saved === 'life' || saved === 'year') switchNotableFilter(saved);
   } catch (error) {
     loading.innerHTML = `<div class="error"><div>Error loading notable birds</div>
       <div style="font-size: 14px; margin-top: 10px;">${escapeHtml(error.message)}</div></div>`;
@@ -449,10 +461,17 @@ function scheduleRender({ fit = false } = {}) {
   }, 250);
 }
 
+/** Rarities to show: all of them, or those needed for the chosen list and not checked off. */
+function notableResults() {
+  const { results } = state.notable;
+  if (state.listType === 'all') return results;
+  return neededRarities(results, state.lists[state.listType]).filter((s) => !isSeen(s.speciesCode));
+}
+
 function currentLocations(codes = visibleCodes()) {
   if (state.notable) {
-    // Raw: every report row, nothing de-duplicated, seen species included
-    return filterLocations(buildLocations(state.home, state.notable.results), { days: state.days });
+    // Every report row of the species shown, nothing de-duplicated
+    return filterLocations(buildLocations(state.home, notableResults()), { days: state.days });
   }
   const results = [...codes].map((c) => state.results.get(resultKey(c))).filter(Boolean);
   return filterLocations(buildLocations(state.home, results), { days: state.days });
@@ -500,10 +519,12 @@ function renderNotableList(locations) {
   }
   const rows = [...bySpecies.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
   const reports = rows.reduce((n, r) => n + r.count, 0);
+  const label = { all: 'Notable', life: 'Possible lifers', year: 'Needed for year list' }[state.listType];
+  const unfiltered = state.listType === 'all' ? ', unfiltered' : '';
   $('species-list').innerHTML =
-    `<h3 class="list-heading">Notable in ${escapeHtml(regionName(state.notable.region))} (${rows.length})
-       <span class="list-heading-detail">${reports} reports at ${locations.length} locations, last ${state.days} days, unfiltered</span></h3>` +
-    rows.map(speciesRow).join('');
+    `<h3 class="list-heading">${label} in ${escapeHtml(regionName(state.notable.region))} (${rows.length})
+       <span class="list-heading-detail">${reports} reports at ${locations.length} locations, last ${state.days} days${unfiltered}</span></h3>` +
+    (rows.map(speciesRow).join('') || '<div class="list-empty">None right now. Try a longer window.</div>');
 }
 
 function renderSpeciesList(locations) {
@@ -813,12 +834,40 @@ function toggleSidebar() {
   $('sidebar-toggle').classList.toggle('active');
 }
 
-async function switchList(listType) {
-  if (listType === state.listType) return;
+function setListType(listType) {
   state.listType = listType;
   document.querySelectorAll('.toggle-option').forEach((opt) => {
     opt.classList.toggle('active', opt.dataset.listType === listType);
   });
+}
+
+// The rarity view's All / Lifers / Year birds toggle. The list is loaded before switching,
+// so a failure leaves the current filter in place.
+let wantedFilter = null;
+async function switchNotableFilter(filter) {
+  if (!state.notable) return; // reports still loading
+  wantedFilter = filter;
+  try {
+    if (filter !== 'all') await getList(filter);
+  } catch (error) {
+    if (wantedFilter === filter) alert(`Couldn't load the ${filter} list: ${error.message}`);
+    return;
+  }
+  if (wantedFilter !== filter) return; // another option was chosen meanwhile
+  setListType(filter);
+  storageSet(NOTABLE_FILTER_KEY, filter);
+  // A selected species that's now filtered out would leave the map blank
+  if (!notableResults().some((s) => s.speciesCode === state.selected)) state.selected = null;
+  render({ fit: true });
+}
+
+async function switchList(listType) {
+  if (NOTABLE_REGION) {
+    switchNotableFilter(listType);
+    return;
+  }
+  if (listType === state.listType) return;
+  setListType(listType);
   document.querySelector('#sidebar-header-text h2').textContent =
     listType === 'life' ? 'Species Nearby (Life List)' : 'Species Nearby (Year List)';
   try {
