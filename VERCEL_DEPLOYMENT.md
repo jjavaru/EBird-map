@@ -51,7 +51,8 @@ map shows only those; "Show them" (or removing the last one) brings the targets 
 **Experiment:** `/?notable=US-OH` maps eBird's rare bird alert for a state over the
 days slider's window. **All** applies no other filtering: every distinct report (several checklists reporting
 one bird each count), hybrids, unconfirmed reports and species you've seen. Badges
-count reports, not species. Works with `?demo&notable=US-OH` too.
+count distinct species, with a corner tag for total reports when some species were
+reported more than once; popups list every report, grouped by species. Works with `?demo&notable=US-OH` too.
 **Lifers** and **Year birds** keep only species missing from that list, and drop hybrids,
 spuhs, slashes, domestics and species you've checked off; unconfirmed reports stay in.
 The choice is remembered.

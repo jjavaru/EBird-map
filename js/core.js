@@ -51,6 +51,23 @@ export function distanceMiles(lat1, lon1, lat2, lon2) {
   return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
+/** Distinct species in a hotspot's rows; in the rarity view one species can have many. */
+const countSpecies = (rows) => new Set(rows.map((s) => s.speciesCode)).size;
+
+/** A hotspot's rows grouped by species: most-reported species first, newest report first. */
+export function groupReports(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    if (!groups.has(row.speciesCode)) {
+      groups.set(row.speciesCode, { speciesCode: row.speciesCode, commonName: row.commonName, reports: [] });
+    }
+    groups.get(row.speciesCode).reports.push(row);
+  }
+  for (const g of groups.values()) g.reports.sort((a, b) => b.date.localeCompare(a.date));
+  return [...groups.values()]
+    .sort((a, b) => b.reports.length - a.reports.length || a.commonName.localeCompare(b.commonName));
+}
+
 /**
  * Turn per-species sightings into hotspots for the map.
  * speciesResults: iterable of { speciesCode, comName, sightings: [{ locId, locName, lat, lng, date, count, subId }] }
@@ -82,7 +99,7 @@ export function buildLocations(home, speciesResults) {
     }
   }
   return [...byLocId.values()]
-    .map((loc) => ({ ...loc, speciesCount: loc.species.length }))
+    .map((loc) => ({ ...loc, speciesCount: countSpecies(loc.species) }))
     .sort((a, b) => b.speciesCount - a.speciesCount || a.distance - b.distance);
 }
 
@@ -103,7 +120,7 @@ export function filterLocations(locations, { days, keep = () => true, now = new 
   return locations
     .map((loc) => {
       const species = loc.species.filter((s) => isWithinDays(s.date, days, now) && keep(s));
-      return species.length ? { ...loc, species, speciesCount: species.length } : null;
+      return species.length ? { ...loc, species, speciesCount: countSpecies(species) } : null;
     })
     .filter(Boolean);
 }

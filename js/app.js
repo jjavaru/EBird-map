@@ -8,7 +8,7 @@
 // Requests go back FETCH_DAYS and the slider filters here; widening it only loads the
 // targets it newly brings in.
 import {
-  buildLocations, computeTargets, createPacer, filterLocations, HttpError, isWithinDays,
+  buildLocations, computeTargets, createPacer, filterLocations, groupReports, HttpError, isWithinDays,
   neededRarities, paced, parseEbirdDate, roundPoint, runLimited, withRetry,
 } from './core.js';
 
@@ -248,6 +248,7 @@ async function showNotable(region, start) {
   for (const id of ['species-picker-form', 'near-me-btn']) $(id).style.display = 'none';
   document.querySelector('#sidebar-header-text h2').textContent = `Notable: ${regionName(region)}`;
   $('list-type-label').textContent = 'Show';
+  $('legend-reports').style.display = '';
   const labels = { all: 'All', life: 'Lifers', year: 'Year birds' };
   document.querySelectorAll('.toggle-option').forEach((opt) => {
     opt.style.display = '';
@@ -380,17 +381,30 @@ function checkButton(code, name) {
     data-species-code="${escapeHtml(code)}" data-species-name="${escapeHtml(name)}">✓</button>`;
 }
 
+const POPUP_REPORTS = 3; // newest reports shown per species; the rest are behind "more"
+
+function reportLine(s) {
+  return `<div class="species-details">
+    ${escapeHtml(s.count)} seen on ${escapeHtml(s.date)}
+    ${s.subId ? ` • <a href="https://ebird.org/checklist/${encodeURIComponent(s.subId)}" target="_blank">View checklist</a>` : ''}
+  </div>`;
+}
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
 function buildPopupHtml(location) {
-  const rows = location.species.map((s) => `
+  const rows = groupReports(location.species).map((s) => `
     <div class="species-item species-row">
       <div class="species-text">
         <div class="species-name">
           <a href="https://ebird.org/species/${encodeURIComponent(s.speciesCode)}" target="_blank">${escapeHtml(s.commonName)}</a>
+          ${s.reports.length > 1 ? `<span class="report-total">${s.reports.length} reports</span>` : ''}
         </div>
-        <div class="species-details">
-          ${escapeHtml(s.count)} seen on ${escapeHtml(s.date)}
-          ${s.subId ? ` • <a href="https://ebird.org/checklist/${encodeURIComponent(s.subId)}" target="_blank">View checklist</a>` : ''}
-        </div>
+        ${s.reports.slice(0, POPUP_REPORTS).map(reportLine).join('')}
+        ${s.reports.length > POPUP_REPORTS ? `<details>
+          <summary>${s.reports.length - POPUP_REPORTS} more</summary>
+          ${s.reports.slice(POPUP_REPORTS).map(reportLine).join('')}
+        </details>` : ''}
       </div>
       ${checkButton(s.speciesCode, s.commonName)}
     </div>`).join('');
@@ -400,7 +414,7 @@ function buildPopupHtml(location) {
   return `
     <div class="location-popup">
       <h3>${escapeHtml(location.name)}</h3>
-      <div class="info">${location.distance} mi away • ${location.speciesCount} species ${hotspotLink}</div>
+      <div class="info">${location.distance} mi away • ${location.speciesCount} species${state.notable ? ` • ${plural(location.species.length, 'report')}` : ''} ${hotspotLink}</div>
       <div class="species-list">${rows}</div>
     </div>`;
 }
@@ -411,10 +425,17 @@ function createHotspotMarker(location) {
   el.style.backgroundColor = colorForCount(location.speciesCount);
   el.textContent = location.speciesCount;
   el.title = location.name;
+  if (location.species.length > location.speciesCount) { // repeat reports (rarity view only)
+    const tag = document.createElement('span');
+    tag.className = 'report-tag';
+    tag.textContent = location.species.length;
+    el.appendChild(tag);
+    el.title += ` (${location.speciesCount} species, ${location.species.length} reports)`;
+  }
   el.style.zIndex = location.speciesCount; // richer hotspots sit on top
   const marker = new maplibregl.Marker({ element: el })
     .setLngLat([location.lng, location.lat])
-    .setPopup(new maplibregl.Popup({ offset: 16 }).setHTML(buildPopupHtml(location)))
+    .setPopup(new maplibregl.Popup({ offset: 16, maxWidth: '300px' }).setHTML(buildPopupHtml(location)))
     .addTo(map);
   return { marker, element: el, species: new Set(location.species.map((s) => s.speciesCode)) };
 }

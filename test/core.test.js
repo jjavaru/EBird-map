@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  buildLocations, computeTargets, createPacer, distanceMiles, filterLocations, HttpError,
+  buildLocations, computeTargets, createPacer, distanceMiles, filterLocations, groupReports, HttpError,
   isWithinDays, makeListMatcher, neededRarities, paced, roundPoint, runLimited, withRetry,
 } from "../js/core.js";
 
@@ -77,6 +77,25 @@ test("filterLocations applies the days window and keep(), dropping empty hotspot
 
   const notA = filterLocations(locations, { days: 7, now, keep: (s) => s.speciesCode !== "a" });
   assert.deepEqual(notA.map((l) => [l.locId, l.speciesCount]), [["L1", 1]]);
+});
+
+test("repeat reports of a species count once, and groupReports keeps them all", () => {
+  const now = new Date("2026-12-27T12:00:00");
+  const at = { locId: "L1", locName: "Pond", lat: 40, lng: -83 };
+  const [loc] = buildLocations({ lat: 40, lng: -83 }, [
+    { speciesCode: "a", comName: "Alpha", sightings: [{ ...at, date: "2026-12-26 08:00", subId: "S1" }] },
+    { speciesCode: "b", comName: "Bravo", sightings: [
+      { ...at, date: "2026-12-10 08:00", subId: "S2" },
+      { ...at, date: "2026-12-25 08:00", subId: "S3" },
+      { ...at, date: "2026-12-26 09:00", subId: "S4" },
+    ] },
+  ]);
+  assert.equal(loc.speciesCount, 2);
+  assert.deepEqual(groupReports(loc.species).map((g) => [g.commonName, g.reports.map((r) => r.subId)]),
+    [["Bravo", ["S4", "S3", "S2"]], ["Alpha", ["S1"]]]);
+
+  const [recent] = filterLocations([loc], { days: 7, now });
+  assert.deepEqual([recent.speciesCount, recent.species.length], [2, 3]);
 });
 
 test("withRetry retries 429s with backoff and honours Retry-After", async () => {

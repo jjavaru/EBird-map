@@ -313,6 +313,16 @@
       font-size: 11px;
       color: #95a5a6;
     }
+    .location-popup .report-total {
+      margin-left: 4px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .location-popup summary {
+      font-size: 11px;
+      color: #3498db;
+      cursor: pointer;
+    }
     .location-popup a {
       color: #3498db;
       text-decoration: none;
@@ -411,6 +421,31 @@
       .maplibregl-marker.hotspot-badge::before {
         inset: -12px;
       }
+    }
+    /* Total reports, on the corner of a badge whose number is distinct species */
+    .report-tag {
+      position: absolute;
+      top: -9px;
+      right: -11px;
+      min-width: 16px;
+      box-sizing: border-box;
+      padding: 2px 4px;
+      border-radius: 8px;
+      border: 1px solid #2c3e50;
+      background: white;
+      color: #2c3e50;
+      font-size: 10px;
+      text-align: center;
+      text-shadow: none;
+    }
+    .legend-item .hotspot-badge {
+      position: relative;
+    }
+    #legend-reports {
+      margin-top: 12px;
+    }
+    #legend-reports .hotspot-badge {
+      margin-right: 16px;
     }
     .hotspot-badge.filtered-out {
       display: none;
@@ -811,6 +846,11 @@
       <div class="legend-item">
         <div class="hotspot-badge" style="background-color: #9b59b6;">1</div>
         <span>1 species</span>
+      </div>
+      <!-- Rarity view only (shown by showNotable) -->
+      <div class="legend-item" id="legend-reports" style="display: none">
+        <div class="hotspot-badge" style="background-color: #9b59b6;">1<span class="report-tag">7</span></div>
+        <span>1 species, 7 reports</span>
       </div>
       <div class="legend-item">
         <div class="legend-color" style="background-color: #2ecc71;"></div>
