@@ -31,7 +31,8 @@ const DEMO_MODE = new URLSearchParams(window.location.search).has('demo')
   || window.location.protocol === 'file:';
 
 // Experiment: ?notable=US-OH maps eBird's rare bird alert for a region: all of it, or only
-// species missing from the life/year list
+// species missing from the life/year list. This is the region the page opened with; the
+// view's own state dropdown can switch to another (see loadNotable).
 const NOTABLE_REGION = new URLSearchParams(window.location.search).get('notable')?.toUpperCase() || null;
 
 const $ = (id) => document.getElementById(id);
@@ -244,9 +245,8 @@ async function searchAt(lat, lng, loadingText = 'Loading bird data...') {
 // ?notable=US-OH: eBird's rare bird alert for a region. "All" maps it with no filtering
 // (duplicate reports, hybrids, unconfirmed and seen species all stay in); "Lifers" and
 // "Year birds" keep only species still needed for that list.
-async function showNotable(region, start) {
+function showNotable(region, start) {
   for (const id of ['species-picker-form', 'near-me-btn']) $(id).style.display = 'none';
-  document.querySelector('#sidebar-header-text h2').textContent = `Notable: ${regionName(region)}`;
   $('list-type-label').textContent = 'Show';
   $('legend-reports').style.display = '';
   const labels = { all: 'All', life: 'Lifers', year: 'Year birds' };
@@ -254,30 +254,71 @@ async function showNotable(region, start) {
     opt.style.display = '';
     opt.textContent = labels[opt.dataset.listType];
   });
-  const saved = storageGet(NOTABLE_FILTER_KEY);
+  $('notable-region-container').style.display = '';
   setListType('all');
+  state.home = roundPoint(start);
+  moveHome();
+  return loadNotable(region);
+}
+
+/**
+ * Load a region's rarities and show them, keeping the days and list filters. If it fails
+ * with another region already on the map, that one stays.
+ */
+async function loadNotable(region) {
+  state.search?.abort(); // a newer choice replaces one still loading
+  const { signal } = (state.search = new AbortController());
+  renderNotableRegion(region);
   const loading = $('loading');
   loading.style.display = 'block';
   loading.textContent = `Loading notable birds in ${regionName(region)}...`;
+  $('map').classList.add('loading');
   try {
-    const { reports } = await withRetry(paced(pacer, () => apiGet('notable', { region, back: FETCH_DAYS })), { baseDelayMs: 0 });
+    const { reports } = await withRetry(
+      paced(pacer, () => apiGet('notable', { region, back: FETCH_DAYS }, { signal })),
+      { signal, baseDelayMs: 0 });
+    if (signal.aborted) return;
     const bySpecies = new Map();
     for (const r of reports) {
       const e = bySpecies.get(r.speciesCode) ?? { speciesCode: r.speciesCode, comName: r.comName, sciName: r.sciName, sightings: [] };
       e.sightings.push(r);
       bySpecies.set(r.speciesCode, e);
     }
+    const firstLoad = !state.notable;
     state.notable = { region, results: [...bySpecies.values()], reportCount: reports.length };
-    state.home = roundPoint(start);
+    state.selected = null;
+    // Keep the URL in step, so reloading or sharing it opens the same state
+    const params = new URLSearchParams(window.location.search);
+    params.set('notable', region);
+    window.history.replaceState(null, '', pageUrl(params));
     $('data-timestamp').textContent = `Updated at ${formatTime(new Date())}`;
     loading.style.display = 'none';
-    moveHome();
     render({ fit: true });
-    if (saved === 'life' || saved === 'year') switchNotableFilter(saved);
+    const saved = storageGet(NOTABLE_FILTER_KEY);
+    if (firstLoad && (saved === 'life' || saved === 'year')) switchNotableFilter(saved);
   } catch (error) {
+    if (signal.aborted) return;
+    if (state.notable) {
+      loading.style.display = 'none';
+      renderNotableRegion(state.notable.region);
+      alert(`Couldn't load notable birds in ${regionName(region)}: ${error.message}`);
+      return;
+    }
     loading.innerHTML = `<div class="error"><div>Error loading notable birds</div>
       <div style="font-size: 14px; margin-top: 10px;">${escapeHtml(error.message)}</div></div>`;
+  } finally {
+    if (!signal.aborted) $('map').classList.remove('loading');
   }
+}
+
+/** The rarity view's heading and state dropdown, set to `region`. */
+function renderNotableRegion(region) {
+  document.querySelector('#sidebar-header-text h2').textContent = `Notable: ${regionName(region)}`;
+  // The URL can name a region that isn't a US state, and the states may not have loaded
+  const listed = state.regions.some((r) => r.code === region);
+  const select = $('notable-region');
+  select.innerHTML = regionOptions(listed ? state.regions : [{ code: region, name: region }, ...state.regions]);
+  select.value = region;
 }
 
 // Last results, so the app still shows something with no signal. One snapshot covers
@@ -505,7 +546,7 @@ function targetsHidden() {
 }
 
 function render({ fit = false } = {}) {
-  if (!state.home) return;
+  if (!state.home || (NOTABLE_REGION && !state.notable)) return; // nothing loaded yet
   const all = currentLocations();
   const locations = targetsHidden() ? currentLocations(new Set(state.picked.keys())) : all;
 
@@ -524,7 +565,8 @@ function render({ fit = false } = {}) {
   if (fit && framed.length) {
     const bounds = new maplibregl.LngLatBounds();
     framed.forEach((loc) => bounds.extend([loc.lng, loc.lat]));
-    bounds.extend([state.home.lng, state.home.lat]);
+    // The rarity view can be of a state far from home; don't zoom out to take in both
+    if (!state.notable) bounds.extend([state.home.lng, state.home.lat]);
     map.fitBounds(bounds, { padding: 50, maxZoom: 12 });
   }
 }
@@ -688,12 +730,21 @@ function renderPicker() {
   input.title = `${names.length} species reported ${state.pickerRegion ? `in ${regionName(state.pickerRegion)}, last ${FETCH_DAYS} days` : `within 50 km, last ${FETCH_DAYS} days`}`;
 }
 
+function regionOptions(regions) {
+  return regions.map((r) => `<option value="${escapeHtml(r.code)}">${escapeHtml(r.name)}</option>`).join('');
+}
+
 function renderRegionOptions() {
   const select = $('species-region');
-  select.innerHTML = '<option value="">Within 50 km</option>' + state.regions
-    .map((r) => `<option value="${escapeHtml(r.code)}">${escapeHtml(r.name)}</option>`).join('');
+  select.innerHTML = '<option value="">Within 50 km</option>' + regionOptions(state.regions);
   select.value = state.pickerRegion;
   if (select.value !== state.pickerRegion) select.value = state.pickerRegion = ''; // stale saved code
+}
+
+/** This page's URL with the given query parameters. */
+function pageUrl(params) {
+  const query = params.toString().replace(/=(?=&|$)/g, ''); // keep ?demo, not ?demo=
+  return `${window.location.pathname}${query && `?${query}`}`;
 }
 
 // Link to the rarity view for the state chosen in the dropdown; in that view, a link back.
@@ -709,8 +760,7 @@ function renderRarityLink() {
     params.set('notable', region);
     link.textContent = `Rarities in ${region === DEFAULT_REGION.code ? DEFAULT_REGION.name : regionName(region)}`;
   }
-  const query = params.toString().replace(/=(?=&|$)/g, ''); // keep ?demo, not ?demo=
-  link.href = `${window.location.pathname}${query && `?${query}`}`;
+  link.href = pageUrl(params);
 }
 
 async function loadRegions() {
@@ -987,6 +1037,7 @@ function wireUi() {
   });
   $('species-picker').addEventListener('input', (e) => e.target.setCustomValidity(''));
   $('species-region').addEventListener('change', (e) => setPickerRegion(e.target.value));
+  $('notable-region').addEventListener('change', (e) => loadNotable(e.target.value));
 
   const nearMeBtn = $('near-me-btn');
   nearMeBtn.addEventListener('click', async () => {

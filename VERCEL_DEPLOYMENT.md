@@ -58,6 +58,8 @@ spuhs, slashes, domestics and species you've checked off; unconfirmed reports st
 The choice is remembered.
 The sidebar's "Rarities in <state>" link opens it for the state chosen in the search
 dropdown (Ohio if none is).
+Once there, the **State** dropdown switches to another state, keeping the days window and
+filter; the URL follows, so it can be reloaded or shared.
 
 ## Deploying to Vercel
 

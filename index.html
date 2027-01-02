@@ -704,6 +704,25 @@
       font-weight: 600;
       cursor: pointer;
     }
+    #notable-region-container {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 20px;
+      background: #34495e;
+      border-bottom: 1px solid #2c3e50;
+      color: white;
+      font-size: 14px;
+      flex-shrink: 0;
+    }
+    #notable-region {
+      flex: 1;
+      min-width: 0;
+      padding: 5px 6px;
+      border: none;
+      border-radius: 4px;
+      font-size: 14px;
+    }
     #rarity-link {
       display: block;
       padding: 10px 20px;
@@ -815,6 +834,12 @@
       <datalist id="species-picker-options"></datalist>
       <button type="submit">Show</button>
     </form>
+
+    <!-- Rarity view only (shown by showNotable): switch to another state -->
+    <div id="notable-region-container" style="display: none">
+      <label for="notable-region">State</label>
+      <select id="notable-region"></select>
+    </div>
 
     <!-- To the state-wide rarity view, and back from it (set by renderRarityLink) -->
     <a id="rarity-link" href="?notable=US-OH">Rarities in Ohio</a>
